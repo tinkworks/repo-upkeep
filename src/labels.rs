@@ -53,6 +53,37 @@ pub(crate) fn show(text: &str) -> String {
     out
 }
 
+/// The name field as the file writes it. A name that starts with `#` (a comment otherwise) or `"` is written in double
+/// quotes, with `"` inside doubled. Any other name is written as it is.
+fn unquote_name(field: &str) -> Result<String, String> {
+    let Some(inner) = field.strip_prefix('"') else {
+        return Ok(field.to_string());
+    };
+    let Some(inner) = inner.strip_suffix('"') else {
+        return Err("a name that starts with a double quote must end with one".to_string());
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' && chars.next() != Some('"') {
+            return Err("a double quote inside a quoted name must be doubled".to_string());
+        }
+        out.push(c);
+    }
+    Ok(out)
+}
+
+/// One line of the file for a label, the way `parse_file` reads it back. A name it cannot write is an error.
+#[cfg(test)]
+fn file_line(label: &Label) -> Result<String, String> {
+    let name = &label.name;
+    if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(format!("the name {} cannot be written in the file", show(name)));
+    }
+    let name = if name.starts_with(['#', '"']) { format!("\"{}\"", name.replace('"', "\"\"")) } else { name.clone() };
+    Ok(format!("{name}\t{}\t{}\n", label.color, label.description))
+}
+
 /// The labels of the file. Every broken line is reported, so one run shows them all.
 fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
     let mut labels: Vec<Label> = Vec::new();
@@ -60,10 +91,19 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     for (i, line) in text.split('\n').enumerate() {
         let n = i + 1;
-        if line.is_empty() || line.starts_with('#') {
+        if line.is_empty() {
             continue;
         }
         let fields: Vec<&str> = line.split('\t').collect();
+        if line.starts_with('#') {
+            // A comment, unless it reads as a label whose name starts with `#`: that is refused, never skipped.
+            if fields.get(1).is_some_and(|color| is_color(color)) {
+                errors.push(format!(
+                    "line {n}: looks like a label whose name starts with #, which is a comment; write the name in double quotes"
+                ));
+            }
+            continue;
+        }
         let (name, color, description) = match fields[..] {
             [name, color] => (name, color, ""),
             [name, color, description] => (name, color, description),
@@ -73,6 +113,14 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
             }
         };
         let before = errors.len();
+        let name = match unquote_name(name) {
+            Ok(name) => name,
+            Err(e) => {
+                errors.push(format!("line {n}: {e}"));
+                continue;
+            }
+        };
+        let name = name.as_str();
         if name.is_empty() || name.trim() != name {
             errors.push(format!("line {n}: the name is empty or has spaces around it"));
         } else if name.chars().count() > MAX_NAME {
@@ -218,6 +266,7 @@ pub(crate) fn run(args: &Args) -> Exit {
         Ok(repo) => repo,
         Err(e) => return fail(Exit::CannotRead, &e),
     };
+    println!("host: {}", github::HOST);
     println!("repository: {}", repo.as_str());
     let have = match github::read_labels(&repo) {
         Ok(have) => have,
@@ -319,6 +368,50 @@ mod tests {
         assert!(parse_file("n\tffffff\tx\r\n").is_err());
         assert!(parse_file("n\tffffff\t\u{1b}[2J\n").is_err());
         assert!(parse_file(&format!("{}\tffffff\tx\n", "é".repeat(50))).is_ok());
+    }
+
+    #[test]
+    fn a_name_starting_with_a_hash_is_written_in_quotes() {
+        let got = parse_file("# comment\n\"#1 priority\"\tffffff\tx\n\"a\"\"b\"\t000000\n").unwrap();
+        assert_eq!(got, vec![label("#1 priority", "ffffff", "x"), label("a\"b", "000000", "")]);
+    }
+
+    #[test]
+    fn a_line_that_may_be_a_label_with_a_hash_is_refused_not_skipped() {
+        for text in ["#bug\tffffff\tx\n", "#bug\tffffff\n", "#bug\tffffff\tx\ty\n"] {
+            let errors = parse_file(text).unwrap_err();
+            assert!(errors.iter().any(|e| e.contains("line 1") && e.contains("double quotes")), "{errors:?}");
+        }
+        // Still a comment: no color field.
+        assert!(parse_file("#just words\tand more words here\tz\nok\tffffff\n").is_ok());
+        assert!(parse_file("# a\tb\nok\tffffff\n").is_ok());
+    }
+
+    #[test]
+    fn unreadable_quotes_are_errors() {
+        for bad in ["\"open\tffffff\tx", "\"a\"b\"\tffffff\tx", "\"x\tffffff\tx", "\"bare\tffffff"] {
+            assert!(parse_file(&format!("{bad}\n")).is_err(), "{bad:?}");
+        }
+        assert!(parse_file("bare\"quote\tffffff\n").is_ok());
+        assert!(parse_file("\"\"\tffffff\n").is_err(), "empty name");
+    }
+
+    #[test]
+    fn what_is_written_reads_back_the_same() {
+        let labels = [
+            label("#1", "ffffff", "x"),
+            label("#", "000000", ""),
+            label("\"quoted\"", "abcdef", "d"),
+            label("\"", "123456", "q"),
+            label("##\"\"", "123456", "q"),
+            label("a#b", "123456", "# not a comment"),
+            label("good first issue", "7057ff", "tab-free"),
+            label("área", "00ff00", "é"),
+        ];
+        let text: String = labels.iter().map(|l| file_line(l).unwrap()).collect();
+        assert_eq!(parse_file(&text).unwrap(), labels);
+        assert!(file_line(&label(" x", "ffffff", "")).is_err());
+        assert!(file_line(&label("a\tb", "ffffff", "")).is_err());
     }
 
     #[test]

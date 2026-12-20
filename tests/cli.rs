@@ -29,6 +29,7 @@ mod labels {
 PATH=/usr/bin:/bin
 dir=$FAKE_DIR
 echo "$*" >> "$dir/log"
+echo "GH_HOST=${GH_HOST-unset} GH_REPO=${GH_REPO-unset}" >> "$dir/env"
 n=
 for a in "$@"; do
   case $a in *'&page='*) n=${a##*&page=} ;; esac
@@ -82,6 +83,10 @@ exit 0
                 .expect("run repo-upkeep")
         }
 
+        fn envs(&self) -> String {
+            fs::read_to_string(self.dir.join("env")).unwrap_or_default()
+        }
+
         fn log(&self) -> String {
             fs::read_to_string(self.dir.join("log")).unwrap_or_default()
         }
@@ -100,6 +105,74 @@ exit 0
     }
 
     const ALL_THREE: &str = "bug\td73a4a\tSomething is broken\nblocked\tb60205\tWaits\nnew-one\t111111\tNew\n";
+
+    #[test]
+    fn every_gh_call_names_github_com_whatever_the_environment_says() {
+        let f = Fake::new("host");
+        f.set("page-1", "bug\td73a4a\tSomething is broken\n");
+        let o = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+            .args(["labels", "--repo", "o/r", "--apply", "--file"])
+            .arg(f.dir.join("labels.tsv"))
+            .env("PATH", f.dir.join("bin"))
+            .env("FAKE_DIR", &f.dir)
+            .env("GH_HOST", "other.example")
+            .env("GH_REPO", "x/y")
+            .output()
+            .expect("run");
+        let stdout = out(&o);
+        assert_eq!(o.status.code(), Some(6), "{stdout}{}", err(&o));
+        let log = f.log();
+        assert!(log.lines().count() >= 4, "{log}");
+        for line in log.lines() {
+            assert!(line.starts_with("api --hostname github.com "), "{line}");
+        }
+        assert!(f.writes().contains("POST"), "{}", f.writes());
+        for line in f.envs().lines() {
+            assert_eq!(line, "GH_HOST=unset GH_REPO=unset");
+        }
+        let host = stdout.find("host: github.com").expect("host printed");
+        assert!(host < stdout.find("repository: o/r").expect("repository printed"), "{stdout}");
+        assert!(host < stdout.find("changed:").expect("changed"), "{stdout}");
+    }
+
+    #[test]
+    fn a_remote_on_another_host_is_refused_before_gh_is_asked() {
+        let f = Fake::new("evil-remote");
+        let work = f.dir.join("work");
+        fs::create_dir_all(&work).expect("mkdir");
+        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&work).status().expect("git").success());
+        git(&["init", "-q"]);
+        git(&["remote", "add", "origin", "https://other.example/x@github.com/o/r"]);
+        let o = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+            .args(["labels", "--file"])
+            .arg(f.dir.join("labels.tsv"))
+            .current_dir(&work)
+            .env("PATH", format!("{}:/usr/bin:/bin", f.dir.join("bin").display()))
+            .env("FAKE_DIR", &f.dir)
+            .output()
+            .expect("run");
+        assert_eq!(o.status.code(), Some(4), "{}{}", out(&o), err(&o));
+        assert_eq!(f.log(), "");
+    }
+
+    #[test]
+    fn a_label_name_with_a_hash_in_the_file_reaches_github() {
+        let f = Fake::new("hash");
+        f.set("labels.tsv", "# c\n\"#1\"\tffffff\tx\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+        assert!(f.writes().contains("name=#1 "), "{}", f.writes());
+    }
+
+    #[test]
+    fn a_hash_line_that_may_be_a_label_stops_before_gh_is_asked() {
+        let f = Fake::new("hash-refused");
+        f.set("labels.tsv", "#1\tffffff\tx\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(3), "{}", err(&o));
+        assert!(err(&o).contains("line 1"), "{}", err(&o));
+        assert_eq!(f.log(), "");
+    }
 
     #[test]
     fn nothing_to_do() {

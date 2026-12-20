@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 
 use crate::labels::{Label, is_color, show};
 
+/// The one host this tool talks to. Every `gh` call names it, so `GH_HOST` or gh's configured default cannot move a write.
+pub(crate) const HOST: &str = "github.com";
 /// GitHub serves at most this many labels a page.
 const PAGE: usize = 100;
 /// A repository with more pages than this is not read: a stuck server must not make the loop endless.
@@ -26,15 +28,47 @@ impl Repo {
     }
 
     /// From a remote URL such as `https://github.com/o/r.git`, `git@github.com:o/r` or `ssh://git@github.com/o/r`.
-    /// A URL can carry a token, so an error never repeats it.
+    /// The host must be `github.com` (any letter case), checked on the host part alone: a user part, which may hold `@`,
+    /// ends at the last `@` before the first `/`, and a port is allowed. A URL can carry a token, so an error never
+    /// repeats it.
     pub(crate) fn from_remote_url(url: &str) -> Result<Self, String> {
         let url = url.trim();
-        let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest);
-        let path = rest
-            .strip_prefix("github.com/")
-            .or_else(|| rest.strip_prefix("github.com:"))
-            .ok_or("the git remote is not on github.com; name the repository with --repo")?;
+        // git and curl end the host at these (a backslash they treat differently, but refusing it is safe), so what
+        // follows must not be read as the host.
+        if url.contains(['?', '#', '\\']) || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err("the git remote has a character that a GitHub remote never has; use --repo".to_string());
+        }
+        let mut web = false;
+        let mut url_form = false;
+        let (authority, path) = match url.split_once("://") {
+            Some((scheme, rest)) => {
+                web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+                url_form = true;
+                if !["https", "http", "ssh", "git"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+                    return Err("the git remote does not use https or ssh; name the repository with --repo".to_string());
+                }
+                rest.split_once('/').ok_or("the git remote does not name owner/name; use --repo")?
+            }
+            // `user@host:path`: no slash may come before the colon.
+            None => url.split_once(':').filter(|(host, _)| !host.contains('/')).ok_or("the git remote is not a URL; use --repo")?,
+        };
+        let (user, host_port) = authority.rsplit_once('@').map_or(("", authority), |(user, host)| (user, host));
+        // git decodes `%` in an ssh or git URL before it looks for the host, and takes the host from `[..]`: a user part
+        // can make git contact another host. Only http(s) keeps `%`, which passwords need.
+        if !web && !user_is_plain(user, url_form) {
+            return Err("the git remote has a user part with characters that a GitHub remote never has; use --repo".to_string());
+        }
+        if host_port.contains(['%', '[', ']']) {
+            return Err(format!("the git remote is not on {HOST}; name the repository with --repo"));
+        }
+        let host = match host_port.split_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
+            Some(_) => return Err("the git remote has a port that is not a number; use --repo".to_string()),
+            None => host_port,
+        };
+        if !host.eq_ignore_ascii_case(HOST) {
+            return Err(format!("the git remote is not on {HOST}; name the repository with --repo"));
+        }
         let path = path.trim_end_matches('/');
         let path = path.strip_suffix(".git").unwrap_or(path);
         Self::parse(path).map_err(|_| "the git remote does not name owner/name; use --repo".to_string())
@@ -58,9 +92,26 @@ impl Repo {
     }
 }
 
+/// A user part of letters, digits, `.`, `_` and `-`; URL forms may add one `:password` of the same characters.
+fn user_is_plain(user: &str, password_allowed: bool) -> bool {
+    let plain = |p: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    match user.split_once(':') {
+        Some((name, password)) => password_allowed && plain(name) && plain(password),
+        None => plain(user),
+    }
+}
+
 /// Runs `gh api` and returns what it printed.
 fn gh(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("gh").arg("api").args(args).stdin(Stdio::null()).output().map_err(|e| format!("cannot run gh: {e}"))?;
+    let out = Command::new("gh")
+        .args(["api", "--hostname", HOST])
+        .args(args)
+        // `GH_HOST` and `GH_REPO` would otherwise steer gh elsewhere; the explicit host and endpoint decide.
+        .env_remove("GH_HOST")
+        .env_remove("GH_REPO")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run gh: {e}"))?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.trim();
@@ -179,24 +230,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_a_repository_from_a_remote() {
-        for url in [
-            "https://github.com/tinkworks/repo-upkeep",
-            "https://github.com/tinkworks/repo-upkeep.git\n",
-            "https://user:secret@github.com/tinkworks/repo-upkeep.git/",
-            "git@github.com:tinkworks/repo-upkeep.git",
-            "ssh://git@github.com/tinkworks/repo-upkeep",
+    fn remote_urls_as_a_table() {
+        let ok = "tinkworks/repo-upkeep";
+        for (url, want) in [
+            ("https://github.com/tinkworks/repo-upkeep", Some(ok)),
+            ("https://github.com/tinkworks/repo-upkeep.git\n", Some(ok)),
+            ("https://github.com/tinkworks/repo-upkeep/", Some(ok)),
+            ("https://github.com/tinkworks/repo-upkeep.git/", Some(ok)),
+            ("https://user@github.com/tinkworks/repo-upkeep", Some(ok)),
+            ("https://user:secret@github.com/tinkworks/repo-upkeep.git/", Some(ok)),
+            ("https://us@er:se@cret@github.com/tinkworks/repo-upkeep", Some(ok)),
+            ("https://github.com:443/tinkworks/repo-upkeep", Some(ok)),
+            ("https://user:pw@github.com:8443/tinkworks/repo-upkeep", Some(ok)),
+            ("ssh://git@github.com/tinkworks/repo-upkeep.git", Some(ok)),
+            ("ssh://git@github.com:22/tinkworks/repo-upkeep", Some(ok)),
+            ("git@github.com:tinkworks/repo-upkeep", Some(ok)),
+            ("git@github.com:tinkworks/repo-upkeep.git", Some(ok)),
+            ("github.com:tinkworks/repo-upkeep", Some(ok)),
+            ("HTTPS://GitHub.COM/tinkworks/repo-upkeep", Some(ok)),
+            ("git@GITHUB.com:tinkworks/repo-upkeep", Some(ok)),
+            ("https://other.example/x@github.com/o/r", None),
+            ("https://other.example/x@github.com/o/r.git", None),
+            ("https://github.com.evil.example/o/r", None),
+            ("https://evil.example/github.com/o/r", None),
+            ("https://notgithub.com/o/r", None),
+            ("https://github.com@evil.example/o/r", None),
+            ("https://github.com:evil/o/r", None),
+            ("https://evil.example?@github.com/o/r", None),
+            ("https://evil.example#@github.com/o/r", None),
+            ("https://evil.example\\@github.com/o/r", None),
+            ("https://evil.example\t@github.com/o/r", None),
+            ("https://github.com/o/r?x=1", None),
+            ("git@github.com.evil.example:o/r", None),
+            ("git@evil.example:github.com/o/r", None),
+            ("ftp://github.com/o/r", None),
+            ("https://github.com/o/r/extra", None),
+            ("https://github.com/o/r/extra/more.git", None),
+            ("git@github.com:o/r/extra", None),
+            ("https://github.com/only-owner", None),
+            ("https://github.com/", None),
+            ("https://github.com", None),
+            ("/some/local/path/github.com:o/r", None),
+            ("", None),
+            ("ssh://evil.example%2F@github.com/o/r", None),
+            ("ssh://evil.example%2Fx@github.com/o/r", None),
+            ("ssh://git@evil.example%2Fx@github.com/o/r", None),
+            ("ssh://%3A22%2Fx@github.com/o/r", None),
+            ("ssh://[evil.example]@github.com/o/r", None),
+            ("ssh://[evil.example]:22@github.com/o/r", None),
+            ("ssh://@[evil.example]@github.com/o/r", None),
+            ("ssh://x@[evil.example]:22@github.com/o/r", None),
+            ("[evil.example]@github.com:o/r", None),
+            ("x@[evil.example]@github.com:o/r", None),
+            ("git://evil.example%2F@github.com/o/r", None),
+            ("git@github.com:/o/r", None),
+            ("git+ssh://git@github.com/o/r", None),
+            ("ssh+git://git@github.com/o/r", None),
+            ("ssh://evil.example%5B@github.com/o/r", None),
+            ("https://github.com%2eevil.example/o/r", None),
+            ("ssh://git@github.com%2eevil.example/o/r", None),
+            ("ssh://git@[github.com]/o/r", None),
+            ("https://github.com/o/r", Some("o/r")),
+            ("https://github.com/o/r.git", Some("o/r")),
+            ("https://user:tok@github.com/o/r", Some("o/r")),
+            ("https://github.com:443/o/r", Some("o/r")),
+            ("ssh://git@github.com/o/r", Some("o/r")),
+            ("ssh://git@github.com:22/o/r", Some("o/r")),
+            ("git@github.com:o/r", Some("o/r")),
+            ("github.com:o/r", Some("o/r")),
+            ("https://evil.example%2F@github.com/o/r", Some("o/r")),
+            ("https://evil.example%3F@github.com/o/r", Some("o/r")),
+            ("https://evil.example;@github.com/o/r", Some("o/r")),
+            ("https://evil.example:80@github.com/o/r", Some("o/r")),
+            ("https://[evil.example]@github.com/o/r", Some("o/r")),
+            ("ssh://evil.example:22@github.com/o/r", Some("o/r")),
+            ("evil.example@github.com:o/r", Some("o/r")),
         ] {
-            assert_eq!(Repo::from_remote_url(url).unwrap().as_str(), "tinkworks/repo-upkeep", "{url}");
+            let got = Repo::from_remote_url(url);
+            match want {
+                Some(want) => assert_eq!(got.as_ref().map(Repo::as_str), Ok(want), "{url}"),
+                None => assert!(got.is_err(), "{url} gave {got:?}"),
+            }
         }
     }
 
     #[test]
     fn refuses_other_remotes_without_repeating_the_url() {
-        let err = Repo::from_remote_url("https://user:secret@example.com/a/b").unwrap_err();
-        assert!(!err.contains("secret"), "{err}");
-        assert!(Repo::from_remote_url("https://github.com/only-owner").is_err());
-        assert!(Repo::from_remote_url("https://github.com/a/b/c").is_err());
+        for url in ["https://user:secret@example.com/a/b", "https://user:secret@github.com/a/b/c", "https://user:secret@github.com:x/a/b"] {
+            let err = Repo::from_remote_url(url).unwrap_err();
+            assert!(!err.contains("secret") && !err.contains("user"), "{err}");
+        }
     }
 
     #[test]

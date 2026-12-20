@@ -34,14 +34,18 @@ repo-upkeep labels [--repo OWNER/NAME] [--file .github/labels.tsv] [--apply]
 Compares the file (name, color and description per line, separated by tabs) with the labels of a GitHub repository.
 Without `--apply` it only prints what it would create or change. It never deletes or renames a label: one that is only
 on GitHub is listed, and a name that differs only in case counts as the same label. The repository is shown before
-anything is changed; without `--repo` it is the `origin` remote.
+anything is changed; without `--repo` it is the `origin` remote, which must be on github.com (https or ssh, any port; for ssh and git a user part
+may hold only letters, digits, `.`, `_`, `-` and an optional `:password`; any other host is refused). Lines starting with `#` are comments. A label whose name starts with `#` or `"`
+is written in double quotes, `"` inside doubled (`"#1 priority"`); a `#` line that looks like a label (a color in its
+second field) is an error, not a comment.
 
 The file is checked first: a broken line, a wrong color, a name twice or no label at all is an error before GitHub is
 asked anything. All pages of labels are read, and a failed read is an error, never "no difference". After `--apply` the
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
 
-GitHub is reached by running `gh api` as a child process. `gh` already holds the login, so repo-upkeep never reads,
+GitHub is reached by running `gh api --hostname github.com` as a child process, with `GH_HOST` and `GH_REPO` removed from
+its environment, so neither can move a write; the host is printed with the repository. `gh` already holds the login, so repo-upkeep never reads,
 passes on or prints a token, and no HTTP or JSON crate is added. Text that comes back is printed with control
 characters escaped.
 
