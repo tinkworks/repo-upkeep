@@ -97,7 +97,7 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
         let fields: Vec<&str> = line.split('\t').collect();
         if line.starts_with('#') {
             // A comment, unless it reads as a label whose name starts with `#`: that is refused, never skipped.
-            if matches!(fields[..], [_, color] | [_, color, _] if is_color(color)) {
+            if fields.get(1).is_some_and(|color| is_color(color)) {
                 errors.push(format!(
                     "line {n}: looks like a label whose name starts with #, which is a comment; write the name in double quotes"
                 ));
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn a_line_that_may_be_a_label_with_a_hash_is_refused_not_skipped() {
-        for text in ["#bug\tffffff\tx\n", "#bug\tffffff\n"] {
+        for text in ["#bug\tffffff\tx\n", "#bug\tffffff\n", "#bug\tffffff\tx\ty\n"] {
             let errors = parse_file(text).unwrap_err();
             assert!(errors.iter().any(|e| e.contains("line 1") && e.contains("double quotes")), "{errors:?}");
         }

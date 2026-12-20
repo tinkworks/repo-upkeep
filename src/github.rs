@@ -33,6 +33,10 @@ impl Repo {
     /// repeats it.
     pub(crate) fn from_remote_url(url: &str) -> Result<Self, String> {
         let url = url.trim();
+        // git and browsers end the host at these, so what follows them must not be read as the host.
+        if url.contains(['?', '#', '\\']) || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return Err("the git remote has a character that a GitHub remote never has; use --repo".to_string());
+        }
         let (authority, path) = match url.split_once("://") {
             Some((scheme, rest)) => {
                 if !["https", "http", "ssh", "git"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
@@ -230,6 +234,11 @@ mod tests {
             ("https://notgithub.com/o/r", None),
             ("https://github.com@evil.example/o/r", None),
             ("https://github.com:evil/o/r", None),
+            ("https://evil.example?@github.com/o/r", None),
+            ("https://evil.example#@github.com/o/r", None),
+            ("https://evil.example\\@github.com/o/r", None),
+            ("https://evil.example\t@github.com/o/r", None),
+            ("https://github.com/o/r?x=1", None),
             ("git@github.com.evil.example:o/r", None),
             ("git@evil.example:github.com/o/r", None),
             ("ftp://github.com/o/r", None),
