@@ -1,0 +1,349 @@
+//! `labels`: compares `.github/labels.tsv` with a repository's labels, and with `--apply` creates or changes them.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+
+use clap::Args as ClapArgs;
+
+use crate::Exit;
+use crate::github::{self, Repo};
+
+/// GitHub's limits on a label.
+const MAX_NAME: usize = 50;
+const MAX_DESCRIPTION: usize = 100;
+
+#[derive(ClapArgs)]
+pub(crate) struct Args {
+    /// The repository as owner/name. Default: the `origin` remote of the current directory.
+    #[arg(long, value_name = "OWNER/NAME")]
+    repo: Option<String>,
+    /// The file to read.
+    #[arg(long, value_name = "PATH", default_value = ".github/labels.tsv")]
+    file: PathBuf,
+    /// Make the changes. Without it nothing is changed.
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Label {
+    pub(crate) name: String,
+    pub(crate) color: String,
+    pub(crate) description: String,
+}
+
+pub(crate) fn is_color(text: &str) -> bool {
+    text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Text from outside, made safe to print: control and invisible direction characters become `\u{..}`.
+pub(crate) fn show(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden =
+            c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        if hidden {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The labels of the file. Every broken line is reported, so one run shows them all.
+fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
+    let mut labels: Vec<Label> = Vec::new();
+    let mut errors = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for (i, line) in text.split('\n').enumerate() {
+        let n = i + 1;
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (name, color, description) = match fields[..] {
+            [name, color] => (name, color, ""),
+            [name, color, description] => (name, color, description),
+            _ => {
+                errors.push(format!("line {n}: expected name, color and description separated by tabs"));
+                continue;
+            }
+        };
+        let before = errors.len();
+        if name.is_empty() || name.trim() != name {
+            errors.push(format!("line {n}: the name is empty or has spaces around it"));
+        } else if name.chars().count() > MAX_NAME {
+            errors.push(format!("line {n}: the name is longer than {MAX_NAME} characters"));
+        }
+        if !is_color(color) {
+            errors.push(format!("line {n}: the color {} is not six hex digits, without #", show(color)));
+        }
+        if description.chars().count() > MAX_DESCRIPTION {
+            errors.push(format!("line {n}: the description is longer than {MAX_DESCRIPTION} characters"));
+        }
+        if [name, description].iter().any(|t| t.chars().any(char::is_control)) {
+            errors.push(format!("line {n}: a control character (is it a CRLF line ending?)"));
+        }
+        if errors.len() > before {
+            continue;
+        }
+        if let Some(first) = seen.insert(name.to_lowercase(), n) {
+            errors.push(format!("line {n}: the name {} is already on line {first} (names ignore case)", show(name)));
+            continue;
+        }
+        labels.push(Label { name: name.to_string(), color: color.to_ascii_lowercase(), description: description.to_string() });
+    }
+    if errors.is_empty() && labels.is_empty() {
+        errors.push("the file has no labels".to_string());
+    }
+    if errors.is_empty() { Ok(labels) } else { Err(errors) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    Create(Label),
+    /// GitHub's label, and what the file wants. The name stays as GitHub has it.
+    Update(Label, Label),
+}
+
+impl Change {
+    fn name(&self) -> &str {
+        match self {
+            Change::Create(want) => &want.name,
+            Change::Update(have, _) => &have.name,
+        }
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Plan {
+    changes: Vec<Change>,
+    /// Labels already as the file says.
+    same: usize,
+    /// Same label, name in another case: GitHub's is kept.
+    case_differs: Vec<(String, String)>,
+    /// Labels GitHub has and the file does not. Never touched.
+    only_on_github: Vec<String>,
+}
+
+fn plan(want: &[Label], have: &[Label]) -> Plan {
+    let by_name: HashMap<String, &Label> = have.iter().map(|l| (l.name.to_lowercase(), l)).collect();
+    let mut plan = Plan::default();
+    for w in want {
+        match by_name.get(&w.name.to_lowercase()) {
+            None => plan.changes.push(Change::Create(w.clone())),
+            Some(h) => {
+                if h.name != w.name {
+                    plan.case_differs.push((w.name.clone(), h.name.clone()));
+                }
+                if h.color == w.color && h.description == w.description {
+                    plan.same += 1;
+                } else {
+                    plan.changes.push(Change::Update((*h).clone(), w.clone()));
+                }
+            }
+        }
+    }
+    let wanted: Vec<String> = want.iter().map(|l| l.name.to_lowercase()).collect();
+    plan.only_on_github = have.iter().filter(|l| !wanted.contains(&l.name.to_lowercase())).map(|l| l.name.clone()).collect();
+    plan
+}
+
+fn describe(plan: &Plan) -> String {
+    let mut out = String::new();
+    for change in &plan.changes {
+        match change {
+            Change::Create(l) => {
+                let _ = writeln!(out, "create {} color {} description {}", q(&l.name), l.color, q(&l.description));
+            }
+            Change::Update(have, want) => {
+                let mut parts = Vec::new();
+                if have.color != want.color {
+                    parts.push(format!("color {} -> {}", have.color, want.color));
+                }
+                if have.description != want.description {
+                    parts.push(format!("description {} -> {}", q(&have.description), q(&want.description)));
+                }
+                let _ = writeln!(out, "change {}: {}", q(&have.name), parts.join(", "));
+            }
+        }
+    }
+    for (file, github) in &plan.case_differs {
+        let _ = writeln!(out, "note {}: GitHub has it as {}; the name is not renamed", q(file), q(github));
+    }
+    for name in &plan.only_on_github {
+        let _ = writeln!(out, "only on GitHub {} (not touched)", q(name));
+    }
+    let creates = plan.changes.iter().filter(|c| matches!(c, Change::Create(_))).count();
+    let _ = writeln!(
+        out,
+        "{creates} to create, {} to change, {} already match, {} only on GitHub",
+        plan.changes.len() - creates,
+        plan.same,
+        plan.only_on_github.len()
+    );
+    out
+}
+
+fn q(text: &str) -> String {
+    format!("\"{}\"", show(text))
+}
+
+fn fail(exit: Exit, message: &str) -> Exit {
+    eprintln!("repo-upkeep: {message}");
+    exit
+}
+
+pub(crate) fn run(args: &Args) -> Exit {
+    let text = match fs::read(&args.file) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return fail(Exit::BadInput, &format!("{} is not UTF-8", args.file.display())),
+        },
+        Err(e) => return fail(Exit::BadInput, &format!("cannot read {}: {e}", args.file.display())),
+    };
+    let want = match parse_file(&text) {
+        Ok(labels) => labels,
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("{}: {e}", args.file.display());
+            }
+            return fail(Exit::BadInput, &format!("{} is not usable; nothing was changed", args.file.display()));
+        }
+    };
+    let repo = match args.repo.as_deref().map_or_else(Repo::from_git, Repo::parse) {
+        Ok(repo) => repo,
+        Err(e) => return fail(Exit::CannotRead, &e),
+    };
+    println!("repository: {}", repo.as_str());
+    let have = match github::read_labels(&repo) {
+        Ok(have) => have,
+        Err(e) => return fail(Exit::CannotRead, &format!("cannot read the labels of {}: {e}", repo.as_str())),
+    };
+    let plan = plan(&want, &have);
+    print!("{}", describe(&plan));
+    if plan.changes.is_empty() {
+        println!("no difference: every label in {} is on GitHub as written", args.file.display());
+        return Exit::Ok;
+    }
+    if !args.apply {
+        println!("nothing was changed; run again with --apply to make the changes");
+        return Exit::Differs;
+    }
+    apply(&repo, &want, &plan)
+}
+
+fn apply(repo: &Repo, want: &[Label], plan: &Plan) -> Exit {
+    let mut done: Vec<String> = Vec::new();
+    for (i, change) in plan.changes.iter().enumerate() {
+        let result = match change {
+            Change::Create(label) => github::create(repo, label),
+            Change::Update(have, label) => github::update(repo, &have.name, label),
+        };
+        match result {
+            Ok(()) => done.push(q(change.name())),
+            Err(e) => {
+                let left: Vec<String> = plan.changes[i + 1..].iter().map(|c| q(c.name())).collect();
+                eprintln!("repo-upkeep: stopped at {}: {e}", q(change.name()));
+                eprintln!("  done: {}", list(&done));
+                eprintln!("  failed: {}", q(change.name()));
+                eprintln!("  not tried: {}", list(&left));
+                return Exit::ApplyFailed;
+            }
+        }
+    }
+    println!("changed: {}", done.join(", "));
+    let have = match github::read_labels(repo) {
+        Ok(have) => have,
+        Err(e) => {
+            return fail(Exit::CannotRead, &format!("the changes were made, but reading {} again failed: {e}", repo.as_str()));
+        }
+    };
+    println!("GitHub now has {} labels; the ones just written:", have.len());
+    for change in &plan.changes {
+        let key = change.name().to_lowercase();
+        match have.iter().find(|l| l.name.to_lowercase() == key) {
+            Some(l) => println!("  {} color {} description {}", q(&l.name), l.color, q(&l.description)),
+            None => println!("  {} is missing", q(change.name())),
+        }
+    }
+    let after = self::plan(want, &have);
+    if after.changes.is_empty() {
+        println!("no difference: every label in the file is on GitHub as written");
+        Exit::Ok
+    } else {
+        print!("{}", describe(&after));
+        fail(Exit::StillDiffers, "GitHub still differs from the file after the changes")
+    }
+}
+
+fn list(items: &[String]) -> String {
+    if items.is_empty() { "none".to_string() } else { items.join(", ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label(name: &str, color: &str, description: &str) -> Label {
+        Label { name: name.into(), color: color.into(), description: description.into() }
+    }
+
+    #[test]
+    fn reads_a_file_with_comments() {
+        let got = parse_file("# c\n\nbug\tD73A4A\tBroken\nno-desc\t000000\nlast\t111111\t\n").unwrap();
+        assert_eq!(got, vec![label("bug", "d73a4a", "Broken"), label("no-desc", "000000", ""), label("last", "111111", "")]);
+    }
+
+    #[test]
+    fn every_broken_line_is_reported() {
+        let errors = parse_file("a\tzzzzzz\tx\nb\n\tffffff\tx\nok\tffffff\tx\nOK\tffffff\ty\nc\tffffff\tx\ty\nd\t#ffffff\n").unwrap_err();
+        assert_eq!(errors.len(), 6, "{errors:?}");
+        assert!(errors[3].contains("already on line 4"), "{errors:?}");
+    }
+
+    #[test]
+    fn an_empty_file_is_an_error() {
+        for text in ["", "\n\n", "# only a comment\n"] {
+            assert!(parse_file(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn limits_and_control_characters_are_errors() {
+        assert!(parse_file(&format!("{}\tffffff\tx\n", "n".repeat(51))).is_err());
+        assert!(parse_file(&format!("n\tffffff\t{}\n", "d".repeat(101))).is_err());
+        assert!(parse_file("n\tffffff\tx\r\n").is_err());
+        assert!(parse_file("n\tffffff\t\u{1b}[2J\n").is_err());
+        assert!(parse_file(&format!("{}\tffffff\tx\n", "é".repeat(50))).is_ok());
+    }
+
+    #[test]
+    fn plans_create_change_same_and_extra() {
+        let want = [label("new", "111111", "n"), label("old", "222222", "o"), label("same", "333333", "s")];
+        let have = [label("Old", "999999", "o"), label("same", "333333", "s"), label("extra", "444444", "")];
+        let p = plan(&want, &have);
+        assert_eq!(p.changes, vec![Change::Create(want[0].clone()), Change::Update(have[0].clone(), want[1].clone())]);
+        assert_eq!(p.same, 1);
+        assert_eq!(p.case_differs, vec![("old".to_string(), "Old".to_string())]);
+        assert_eq!(p.only_on_github, vec!["extra".to_string()]);
+    }
+
+    #[test]
+    fn a_case_only_difference_is_not_a_change() {
+        let p = plan(&[label("bug", "111111", "x")], &[label("Bug", "111111", "x")]);
+        assert_eq!(p.changes.len(), 0);
+        assert_eq!(p.same, 1);
+    }
+
+    #[test]
+    fn terminal_escapes_are_not_printed() {
+        let hostile = label("a\u{1b}[31m", "111111", "\u{1b}]0;title\u{7}\u{202e}x\u{85}");
+        let out = describe(&plan(std::slice::from_ref(&hostile), &[label("b\u{9b}", "000000", "")]));
+        assert!(!out.chars().any(|c| c != '\n' && (c.is_control() || c == '\u{202e}')), "{out:?}");
+        assert!(out.contains("\\u{1b}[31m") && out.contains("\\u{202e}"), "{out}");
+    }
+}
