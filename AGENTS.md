@@ -35,3 +35,23 @@ until you find the one that broke it, then fix forward:
 ```bash
 gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 ```
+
+## Map
+
+- `src/main.rs`: the command line. It must never exit with 0 without having done something.
+- `tests/cli.rs`: runs the built binary.
+- `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
+
+## Next
+
+The scripts it replaces are listed in tinkworks/rust-build#309, and the order of the whole move is in
+tinkworks/rust-build#310. One subcommand at a time, smallest first:
+
+1. `labels`: from `.github/labels.tsv`. It shows what it would change first, and never deletes a label.
+2. `worktree`: one folder per branch.
+3. `template`: `status`, then `update`. Tested on a repository that has drifted.
+4. `setup-machine`: the five versions of `cloud-env-setup.sh` as one. List what differs between them first.
+5. `cross-lint`, with its stand-in C compiler.
+6. Each subcommand is done when the script is gone from the template and every copy has an issue or a pull request.
+
+Undecided: whether the runner VM scripts and the benchmark and profiling scripts belong here.
