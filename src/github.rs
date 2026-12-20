@@ -33,12 +33,17 @@ impl Repo {
     /// repeats it.
     pub(crate) fn from_remote_url(url: &str) -> Result<Self, String> {
         let url = url.trim();
-        // git and browsers end the host at these, so what follows them must not be read as the host.
+        // git and curl end the host at these (a backslash they treat differently, but refusing it is safe), so what
+        // follows must not be read as the host.
         if url.contains(['?', '#', '\\']) || url.contains(|c: char| c.is_whitespace() || c.is_control()) {
             return Err("the git remote has a character that a GitHub remote never has; use --repo".to_string());
         }
+        let mut web = false;
+        let mut url_form = false;
         let (authority, path) = match url.split_once("://") {
             Some((scheme, rest)) => {
+                web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+                url_form = true;
                 if !["https", "http", "ssh", "git"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
                     return Err("the git remote does not use https or ssh; name the repository with --repo".to_string());
                 }
@@ -47,7 +52,15 @@ impl Repo {
             // `user@host:path`: no slash may come before the colon.
             None => url.split_once(':').filter(|(host, _)| !host.contains('/')).ok_or("the git remote is not a URL; use --repo")?,
         };
-        let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let (user, host_port) = authority.rsplit_once('@').map_or(("", authority), |(user, host)| (user, host));
+        // git decodes `%` in an ssh or git URL before it looks for the host, and takes the host from `[..]`: a user part
+        // can make git contact another host. Only http(s) keeps `%`, which passwords need.
+        if !web && !user_is_plain(user, url_form) {
+            return Err("the git remote has a user part with characters that a GitHub remote never has; use --repo".to_string());
+        }
+        if host_port.contains(['%', '[', ']']) {
+            return Err(format!("the git remote is not on {HOST}; name the repository with --repo"));
+        }
         let host = match host_port.split_once(':') {
             Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => host,
             Some(_) => return Err("the git remote has a port that is not a number; use --repo".to_string()),
@@ -76,6 +89,15 @@ impl Repo {
 
     pub(crate) fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// A user part of letters, digits, `.`, `_` and `-`; URL forms may add one `:password` of the same characters.
+fn user_is_plain(user: &str, password_allowed: bool) -> bool {
+    let plain = |p: &str| p.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    match user.split_once(':') {
+        Some((name, password)) => password_allowed && plain(name) && plain(password),
+        None => plain(user),
     }
 }
 
@@ -250,6 +272,39 @@ mod tests {
             ("https://github.com", None),
             ("/some/local/path/github.com:o/r", None),
             ("", None),
+            ("ssh://evil.example%2F@github.com/o/r", None),
+            ("ssh://evil.example%2Fx@github.com/o/r", None),
+            ("ssh://git@evil.example%2Fx@github.com/o/r", None),
+            ("ssh://%3A22%2Fx@github.com/o/r", None),
+            ("ssh://[evil.example]@github.com/o/r", None),
+            ("ssh://[evil.example]:22@github.com/o/r", None),
+            ("ssh://@[evil.example]@github.com/o/r", None),
+            ("ssh://x@[evil.example]:22@github.com/o/r", None),
+            ("[evil.example]@github.com:o/r", None),
+            ("x@[evil.example]@github.com:o/r", None),
+            ("git://evil.example%2F@github.com/o/r", None),
+            ("git@github.com:/o/r", None),
+            ("git+ssh://git@github.com/o/r", None),
+            ("ssh+git://git@github.com/o/r", None),
+            ("ssh://evil.example%5B@github.com/o/r", None),
+            ("https://github.com%2eevil.example/o/r", None),
+            ("ssh://git@github.com%2eevil.example/o/r", None),
+            ("ssh://git@[github.com]/o/r", None),
+            ("https://github.com/o/r", Some("o/r")),
+            ("https://github.com/o/r.git", Some("o/r")),
+            ("https://user:tok@github.com/o/r", Some("o/r")),
+            ("https://github.com:443/o/r", Some("o/r")),
+            ("ssh://git@github.com/o/r", Some("o/r")),
+            ("ssh://git@github.com:22/o/r", Some("o/r")),
+            ("git@github.com:o/r", Some("o/r")),
+            ("github.com:o/r", Some("o/r")),
+            ("https://evil.example%2F@github.com/o/r", Some("o/r")),
+            ("https://evil.example%3F@github.com/o/r", Some("o/r")),
+            ("https://evil.example;@github.com/o/r", Some("o/r")),
+            ("https://evil.example:80@github.com/o/r", Some("o/r")),
+            ("https://[evil.example]@github.com/o/r", Some("o/r")),
+            ("ssh://evil.example:22@github.com/o/r", Some("o/r")),
+            ("evil.example@github.com:o/r", Some("o/r")),
         ] {
             let got = Repo::from_remote_url(url);
             match want {

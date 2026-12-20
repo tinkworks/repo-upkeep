@@ -34,8 +34,8 @@ repo-upkeep labels [--repo OWNER/NAME] [--file .github/labels.tsv] [--apply]
 Compares the file (name, color and description per line, separated by tabs) with the labels of a GitHub repository.
 Without `--apply` it only prints what it would create or change. It never deletes or renames a label: one that is only
 on GitHub is listed, and a name that differs only in case counts as the same label. The repository is shown before
-anything is changed; without `--repo` it is the `origin` remote, which must be on github.com (https or ssh, any user
-part or port; any other host is refused). Lines starting with `#` are comments. A label whose name starts with `#` or `"`
+anything is changed; without `--repo` it is the `origin` remote, which must be on github.com (https or ssh, any port; for ssh and git a user part
+may hold only letters, digits, `.`, `_`, `-` and an optional `:password`; any other host is refused). Lines starting with `#` are comments. A label whose name starts with `#` or `"`
 is written in double quotes, `"` inside doubled (`"#1 priority"`); a `#` line that looks like a label (a color in its
 second field) is an error, not a comment.
 
