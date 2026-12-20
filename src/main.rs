@@ -1,18 +1,58 @@
 //! Keeps a repository and the machines it runs on in shape: template updates, labels, worktrees, machine setup.
 
+mod github;
+mod labels;
+
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
-/// No answer: nothing was done.
-const NO_ANSWER: u8 = 2;
+/// What the process exits with. The README lists them in one table; keep it in step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Exit {
+    /// The work is done, or there was nothing to do.
+    Ok = 0,
+    /// A check found differences and changed nothing.
+    Differs = 1,
+    /// No answer: no subcommand was given, or the command line is wrong.
+    NoAnswer = 2,
+    /// An input file is missing, unreadable, empty or broken.
+    BadInput = 3,
+    /// GitHub could not be read, or the repository could not be named.
+    CannotRead = 4,
+    /// A change failed partway; some were made.
+    ApplyFailed = 5,
+    /// The changes were made, and GitHub still differs when read again.
+    StillDiffers = 6,
+}
+
+impl From<Exit> for ExitCode {
+    fn from(exit: Exit) -> Self {
+        ExitCode::from(exit as u8)
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "repo-upkeep", version, about)]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Compare `.github/labels.tsv` with a repository's labels; create or change them with `--apply`.
+    ///
+    /// Never deletes or renames a label. A label that exists only on GitHub is listed.
+    Labels(labels::Args),
+}
 
 fn main() -> ExitCode {
-    let Cli {} = Cli::parse();
-    eprintln!("repo-upkeep: nothing is built yet, so nothing was done");
-    ExitCode::from(NO_ANSWER)
+    match Cli::parse().command {
+        Some(Command::Labels(args)) => labels::run(&args).into(),
+        None => {
+            eprintln!("repo-upkeep: no subcommand given, so nothing was done (try --help)");
+            Exit::NoAnswer.into()
+        }
+    }
 }

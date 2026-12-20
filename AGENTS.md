@@ -38,7 +38,10 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 ## Map
 
-- `src/main.rs`: the command line. It must never exit with 0 without having done something.
+- `src/main.rs`: the command line and the exit codes (the README table lists them). It must never exit with 0
+  without having done something.
+- `src/labels.rs`: `labels`: reads `.github/labels.tsv`, plans, applies, reads again.
+- `src/github.rs`: the only place that talks to GitHub, by running `gh api` as a child.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -47,7 +50,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 The scripts it replaces are listed in tinkworks/rust-build#309, and the order of the whole move is in
 tinkworks/rust-build#310. One subcommand at a time, smallest first:
 
-1. `labels`: from `.github/labels.tsv`. It shows what it would change first, and never deletes a label.
+1. `labels`: built (`src/labels.rs`, `src/github.rs`). Left: take `scripts/repo/labels.sh` out of the template, and
+   give each copy an issue or a pull request (item 6).
 2. `worktree`: one folder per branch.
 3. `template`: `status`, then `update`. Tested on a repository that has drifted.
 4. `setup-machine`: the five versions of `cloud-env-setup.sh` as one. List what differs between them first.
