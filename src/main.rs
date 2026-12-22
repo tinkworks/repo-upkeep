@@ -4,6 +4,7 @@ mod git;
 mod github;
 mod labels;
 mod template;
+mod unicode;
 
 use std::process::ExitCode;
 

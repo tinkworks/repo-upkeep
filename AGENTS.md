@@ -41,6 +41,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line and the exit codes (the README table lists them). It must never exit with 0
   without having done something.
 - `src/labels.rs`: `labels`: reads `.github/labels.tsv`, plans, applies, reads again.
+- `src/unicode.rs`: which characters do not show (Unicode 18.0 data): what `show` escapes and a label name may not
+  hold. A newer Unicode version is copied in from its `PropList.txt`, `DerivedCoreProperties.txt` and `emoji-data.txt`.
 - `src/github.rs`: the only place that talks to the GitHub API, by running `gh api --include` as a child; it waits out
   a rate limit, its waits going through a sleeper that tests replace.
 - `src/template.rs`: `template status`: which files the template's `scaffold.py` and `releases.py` give a tool, and how
