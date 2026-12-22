@@ -123,7 +123,7 @@ Line endings are the checkout's, so CRLF reads as LF. Whether a file can be run 
 
 Each file is matched against every version the template has had, so `behind` needs no record. Telling `changed` from
 `both` needs the template commit the copy was made from: `scaffold.py` names it in the first commit,
-`Scaffold from owner/name@<commit>`. A shallow clone has no first commit, and says so.
+`Scaffold from owner/name@<commit>`, where words may follow the commit after a comma or white space. A shallow clone has no first commit, and says so.
 
 The template is cloned without file contents (`--filter=blob:none`) into a folder under `TMPDIR`, and the files
 compared are fetched in one request; the folder is removed afterwards. The repository's working tree is read, and git
