@@ -387,3 +387,281 @@ exit 0
         assert!(!out(&o).contains("token") && !err(&o).contains("token"));
     }
 }
+
+/// `template status` against a made-up template and tool, both git repositories in a scratch folder: no network.
+mod template {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const SUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit<P: AsRef<str>, T: AsRef<str>>(dir: &Path, files: &[(P, T)], message: &str) -> String {
+        for (path, text) in files {
+            let path = dir.join(path.as_ref());
+            fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            fs::write(path, text.as_ref()).expect("write");
+        }
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-qm", message]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    fn tools(lock_rules: &str) -> String {
+        format!("# pins\nlock-rules {lock_rules} -\nrepo-rules 0.5.1 -\n")
+    }
+
+    fn sums(lock_rules: &str) -> String {
+        format!("{SUM}  lock-rules-x86_64-v{lock_rules}.tar.gz\n{SUM}  repo-rules-x86_64-v0.5.1.tar.gz\n")
+    }
+
+    /// The template as it was when the tool was made, and as it is now.
+    fn template_then() -> Vec<(&'static str, String)> {
+        vec![
+            (".shellcheckrc", "disable=SC1091\n".into()),
+            ("CLAUDE.md", "See AGENTS.md.\n".into()),
+            ("rust-toolchain.toml", "[toolchain]\n# desktop # strip:desktop\nchannel = \"1.100.1\"\n".into()),
+            ("scripts/ci/pinned-binary.sh", "cd \"$(dirname \"$0\")/../..\"\n".into()),
+            (".claude/skills/new-tool/files/deny.toml", "allow = []\n".into()),
+            (".claude/skills/new-tool/files/README.md", "# {{bin}}\n".into()),
+            (".claude/skills/new-tool/files/.github/workflows/ci.yml", "- uses: {{action:actions/checkout}}\n".into()),
+            (".claude/skills/new-tool/release/RELEASING.md", "Release by hand.\n".into()),
+            ("ci/tools.txt", tools("0.2.0")),
+            ("ci/tools.sha256", sums("0.2.0")),
+            ("src/lib.rs", "// not shared\n".into()),
+        ]
+    }
+
+    fn template_now() -> Vec<(&'static str, String)> {
+        let mut files = template_then();
+        for (path, text) in &mut files {
+            match *path {
+                ".claude/skills/new-tool/files/deny.toml" => *text = "allow = [\"MIT\"]\n".into(),
+                ".claude/skills/new-tool/files/.github/workflows/ci.yml" => {
+                    *text = "- uses: {{action:actions/checkout}}\n- run: cargo t\n".into();
+                }
+                ".claude/skills/new-tool/release/RELEASING.md" => *text = "Release from green.\n".into(),
+                "ci/tools.txt" => *text = tools("0.5.1"),
+                "ci/tools.sha256" => *text = sums("0.5.1"),
+                _ => {}
+            }
+        }
+        files.push((".claude/skills/new-tool/release/release.yml", "on: workflow_dispatch\n".into()));
+        files
+    }
+
+    /// What `scaffold.py` makes of the template's files: what each tool has, with its own README and pins filled in.
+    fn scaffolded(template: &[(&'static str, String)]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (path, text) in template {
+            let (to, text) = match *path {
+                "rust-toolchain.toml" => (*path, text.replace("# desktop # strip:desktop\n", "")),
+                "scripts/ci/pinned-binary.sh" => ("scripts/pinned-binary.sh", text.replace("/../..", "/..")),
+                ".claude/skills/new-tool/files/README.md" => ("README.md", "# my-tool\n".into()),
+                ".claude/skills/new-tool/release/RELEASING.md" => ("RELEASING.md", text.clone()),
+                ".claude/skills/new-tool/release/release.yml" => (".github/workflows/release.yml", text.clone()),
+                "src/lib.rs" => continue,
+                _ => match path.strip_prefix(".claude/skills/new-tool/files/") {
+                    Some(rel) => (rel, text.replace("{{action:actions/checkout}}", "actions/checkout@0123abcd # v4")),
+                    None => (*path, text.clone()),
+                },
+            };
+            out.push((to.to_string(), text));
+        }
+        out
+    }
+
+    struct Case {
+        dir: PathBuf,
+        template: PathBuf,
+        tool: PathBuf,
+        base: String,
+    }
+
+    impl Case {
+        /// A template with two commits, and a tool made from the first.
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("template").join(name);
+            let _ = fs::remove_dir_all(&dir);
+            let (template, tool) = (dir.join("template"), dir.join("tool"));
+            for d in [&template, &tool, &dir.join("tmp")] {
+                fs::create_dir_all(d).expect("mkdir");
+            }
+            git(&template, &["init", "-q"]);
+            let base = commit(&template, &template_then(), "template then");
+            commit(&template, &template_now(), "template now");
+            git(&tool, &["init", "-q"]);
+            commit(&tool, &scaffolded(&template_then()), &format!("Scaffold from example/template@{}", &base[..12]));
+            Self { dir, template, tool, base }
+        }
+
+        fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            cmd.args(["template", "status"]);
+            if !args.contains(&"--template") {
+                cmd.arg("--template").arg(&self.template);
+            }
+            cmd.args(args).current_dir(dir).env("TMPDIR", self.dir.join("tmp")).output().expect("run repo-upkeep")
+        }
+
+        fn run(&self) -> Output {
+            self.run_in(&self.tool, &[])
+        }
+
+        /// What git says of the tool: its refs, its status and its index.
+        fn state(&self) -> String {
+            let index = fs::read(self.tool.join(".git/index")).expect("index");
+            format!("{}\n{}\n{}", git(&self.tool, &["for-each-ref"]), git(&self.tool, &["status", "--porcelain"]), index.len())
+        }
+    }
+
+    fn out(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn err(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    }
+
+    #[test]
+    fn a_tool_that_has_drifted_gets_one_line_per_file_and_exit_1() {
+        let c = Case::new("drifted");
+        commit(
+            &c.tool,
+            &[
+                ("CLAUDE.md", "See AGENTS.md, and mine.\n"),
+                (".github/workflows/ci.yml", "- uses: actions/checkout@0123abcd # v4\n- run: make\n"),
+                ("scripts/bump-scope.py", "# old\n"),
+            ],
+            "Own changes",
+        );
+        fs::remove_file(c.tool.join(".shellcheckrc")).expect("rm");
+        let before = c.state();
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        let base = &c.base[..12];
+        let want = [
+            "missing   .shellcheckrc: the template has it".to_string(),
+            format!("changed   CLAUDE.md: changed here; the template has not changed it since {base}"),
+            format!("both      .github/workflows/ci.yml: changed here, and the template changed it after {base}"),
+            format!("behind    deny.toml: the template's version of {base}; the template has changed it since"),
+            format!("behind    RELEASING.md: the template's version of {base}; the template has changed it since"),
+            format!("missing   .github/workflows/release.yml: the template added it after {base}"),
+            "older     ci/tools.txt: lock-rules 0.2.0; the template pins 0.5.1".to_string(),
+            "left-over scripts/bump-scope.py: the template's tools no longer have it".to_string(),
+        ];
+        let s = out(&o);
+        let lines: Vec<&str> = s.lines().filter(|l| !l.starts_with("template:") && !l.starts_with("copied from:")).collect();
+        assert_eq!(lines.len(), want.len() + 1, "{s}");
+        for (line, want) in lines.iter().zip(&want) {
+            assert!(line.starts_with(want.as_str()), "{line}\nwant {want}");
+        }
+        assert!(s.contains(&format!("copied from: {base} (named by the first commit)")), "{s}");
+        assert!(s.contains("8 differ from the template at"), "{s}");
+        // Only read: the tool is as it was, and the scratch clone is gone.
+        assert_eq!(c.state(), before);
+        assert_eq!(fs::read_dir(c.dir.join("tmp")).expect("tmp").count(), 0);
+    }
+
+    #[test]
+    fn a_tool_in_step_with_the_template_exits_0() {
+        let c = Case::new("in-step");
+        commit(&c.tool, &scaffolded(&template_now()), "Take the template");
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("no difference"), "{}", out(&o));
+        // Its README is its own: a starting point, never compared.
+        assert!(fs::read_to_string(c.tool.join("README.md")).expect("readme").contains("my-tool"));
+    }
+
+    #[test]
+    fn without_release_files_they_are_not_compared() {
+        let c = Case::new("no-release");
+        commit(&c.tool, &scaffolded(&template_now()), "Take the template");
+        git(&c.tool, &["rm", "-q", "RELEASING.md", ".github/workflows/release.yml"]);
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("note: no release files here"), "{}", out(&o));
+    }
+
+    #[test]
+    fn a_shallow_clone_still_tells_an_older_version_but_not_where_it_came_from() {
+        let c = Case::new("shallow");
+        commit(&c.tool, &[("CLAUDE.md", "mine\n")], "Own change");
+        let url = format!("file://{}", c.tool.display());
+        git(&c.dir, &["clone", "-q", "--depth", "1", &url, "shallow"]);
+        let o = c.run_in(&c.dir.join("shallow"), &[]);
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        let s = out(&o);
+        assert!(s.contains("copied from: not known: a shallow clone"), "{s}");
+        assert!(s.contains("behind    deny.toml"), "{s}");
+        assert!(s.contains("differs   CLAUDE.md: changed here; not recorded whether the template changed it too"), "{s}");
+    }
+
+    #[test]
+    fn no_such_template_is_an_error_of_its_own() {
+        let c = Case::new("no-template");
+        let missing = c.dir.join("nowhere");
+        let o = c.run_in(&c.tool, &["--template", missing.to_str().expect("utf-8")]);
+        assert_eq!(o.status.code(), Some(4), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("cannot fetch the template"), "{}", err(&o));
+        assert!(!out(&o).contains("no difference"));
+        assert_eq!(fs::read_dir(c.dir.join("tmp")).expect("tmp").count(), 0);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_a_repository_is_an_error() {
+        let c = Case::new("not-a-repo");
+        let plain = c.dir.join("plain");
+        fs::create_dir_all(&plain).expect("mkdir");
+        let o = c.run_in(&c.tool, &["--dir", plain.to_str().expect("utf-8")]);
+        assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("not in a git repository"), "{}", err(&o));
+    }
+
+    #[test]
+    fn a_repository_that_did_not_come_from_the_template_is_an_error() {
+        let c = Case::new("unrelated");
+        let other = c.dir.join("other");
+        fs::create_dir_all(&other).expect("mkdir");
+        git(&other, &["init", "-q"]);
+        commit(&other, &[("README.md", "# other\n")], "First");
+        let o = c.run_in(&other, &[]);
+        assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("nothing here came from the template"), "{}", err(&o));
+    }
+
+    #[test]
+    fn a_whole_copy_of_the_template_is_refused_not_passed() {
+        let c = Case::new("whole-copy");
+        commit(&c.tool, &[(".template.toml", "template = \"example/template\"\n")], "init.py");
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("update.sh"), "{}", err(&o));
+        assert_eq!(out(&o), "");
+    }
+
+    #[test]
+    fn a_template_that_is_not_the_template_is_an_error() {
+        let c = Case::new("wrong-template");
+        let other = c.dir.join("other");
+        fs::create_dir_all(&other).expect("mkdir");
+        git(&other, &["init", "-q"]);
+        commit(&other, &[("README.md", "# other\n")], "First");
+        let o = c.run_in(&c.tool, &["--template", other.to_str().expect("utf-8")]);
+        assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("is it the template?"), "{}", err(&o));
+    }
+}

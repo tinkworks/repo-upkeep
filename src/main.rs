@@ -1,7 +1,9 @@
 //! Keeps a repository and the machines it runs on in shape: template updates, labels, worktrees, machine setup.
 
+mod git;
 mod github;
 mod labels;
+mod template;
 
 use std::process::ExitCode;
 
@@ -18,7 +20,7 @@ pub(crate) enum Exit {
     NoAnswer = 2,
     /// An input file is missing, unreadable, empty or broken.
     BadInput = 3,
-    /// GitHub could not be read, or the repository could not be named.
+    /// GitHub or the template could not be read, or the repository could not be named.
     CannotRead = 4,
     /// A change failed partway; some were made.
     ApplyFailed = 5,
@@ -45,11 +47,15 @@ enum Command {
     ///
     /// Never deletes or renames a label. A label that exists only on GitHub is listed.
     Labels(labels::Args),
+    /// Compare a repository with the template it was made from.
+    #[command(subcommand)]
+    Template(template::Command),
 }
 
 fn main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::Labels(args)) => labels::run(&args).into(),
+        Some(Command::Template(command)) => template::run(&command).into(),
         None => {
             eprintln!("repo-upkeep: no subcommand given, so nothing was done (try --help)");
             Exit::NoAnswer.into()

@@ -2,8 +2,8 @@
 
 Keeps a repository and the machines it runs on in shape: template updates, labels, worktrees, machine setup.
 
-**Status:** `labels` works. Everything else is planned in [AGENTS.md](AGENTS.md); without a subcommand the command
-exits with 2 and says nothing was done.
+**Status:** `labels` and `template status` work. Everything else is planned in [AGENTS.md](AGENTS.md); without a
+subcommand the command exits with 2 and says nothing was done.
 
 ## What it will answer
 
@@ -49,15 +49,51 @@ its environment, so neither can move a write; the host is printed with the repos
 passes on or prints a token, and no HTTP or JSON crate is added. Text that comes back is printed with control
 characters escaped.
 
+## Template status
+
+```bash
+repo-upkeep template status [--template URL] [--dir PATH]
+```
+
+Says which files a tool made from the template ([tinkworks/rust-build](https://github.com/tinkworks/rust-build), with
+its new-tool skill) no longer has in the template's current form, one line each, and changes nothing. A line starts
+with what is wrong:
+
+| Word | Means |
+| --- | --- |
+| `missing` | The template has the file; this repository doesn't |
+| `behind` | The file is an older version of the template's: the template changed it, and this repository hasn't taken it |
+| `changed` | This repository changed its copy; the template hasn't changed it since the copy was made |
+| `both` | This repository changed its copy, and the template changed it too |
+| `differs` | This repository changed its copy; whether the template changed it too is not recorded |
+| `older` | `ci/tools.txt` pins a tool at an older version than the template's |
+| `left-over` | A file the template's tools no longer have (`scripts/bump-scope.py`, `scripts/ci-result.sh`) |
+
+The files are the ones the template's `scaffold.py` and `releases.py` give a tool: those it keeps as they are
+(`.shellcheckrc`, `CLAUDE.md`, `LICENSE-FSL.md`, `rust-toolchain.toml`, `rustfmt.toml`, `scripts/pinned-binary.sh`),
+those it fills in from the skill's `files/` (where each `{{...}}` matches any text on its line, so action pins and the
+tool's name are not compared), and the release files when the repository has any of them. The skill's `AGENTS.md`,
+`README.md`, `Cargo.toml`, `src/` and `tests/` are where a tool starts, so they are not compared. The pins in
+`ci/tools.txt` and `ci/tools.sha256` are compared by tool and version, for the tools the repository pins.
+
+Each file is matched against every version the template has had, so `behind` needs no record. Telling `changed` from
+`both` needs the template commit the copy was made from: `scaffold.py` names it in the first commit,
+`Scaffold from owner/name@<commit>`. A shallow clone has no first commit, and says so.
+
+The template is cloned without file contents (`--filter=blob:none`) into a folder under `TMPDIR`, and the files
+compared are fetched in one request; the folder is removed afterwards. The repository's working tree is read, and git
+is run there only to read (`GIT_OPTIONAL_LOCKS=0`). A whole copy of the template, made with `init.py` and recording
+`.template.toml`, is refused: the template's `scripts/template/update.sh` answers for it.
+
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
 | 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again) |
-| 1 | `labels` found differences and changed nothing |
+| 1 | `labels` or `template status` found differences and changed nothing |
 | 2 | No answer: no subcommand, or a wrong command line |
-| 3 | An input file is missing, unreadable, empty or broken |
-| 4 | GitHub could not be read, `gh` could not be run, or the repository is not named |
+| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), or the template has no new-tool skill |
+| 4 | GitHub or the template could not be read (no network, no such repository), `gh` or `git` could not be run, or the repository is not named |
 | 5 | `labels --apply` failed partway; the message lists what was done |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
 

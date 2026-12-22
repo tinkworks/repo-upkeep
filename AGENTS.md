@@ -41,7 +41,11 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/main.rs`: the command line and the exit codes (the README table lists them). It must never exit with 0
   without having done something.
 - `src/labels.rs`: `labels`: reads `.github/labels.tsv`, plans, applies, reads again.
-- `src/github.rs`: the only place that talks to GitHub, by running `gh api` as a child.
+- `src/github.rs`: the only place that talks to the GitHub API, by running `gh api` as a child.
+- `src/template.rs`: `template status`: which files the template's `scaffold.py` and `releases.py` give a tool, and how
+  each is compared. Mirrors those scripts; a change there is copied here.
+- `src/git.rs`: runs `git`: reads the repository (never writes it), and clones the template without file contents
+  into a scratch folder that is removed afterwards.
 - `tests/cli.rs`: runs the built binary.
 - `mek/pull-request.js`: what [mek](https://github.com/tinkworks/mek) checks on a pull request, beside `ci.yml`.
 
@@ -53,7 +57,9 @@ tinkworks/rust-build#310. One subcommand at a time, smallest first:
 1. `labels`: built (`src/labels.rs`, `src/github.rs`). Left: take `scripts/repo/labels.sh` out of the template, and
    give each copy an issue or a pull request (item 6).
 2. `worktree`: one folder per branch.
-3. `template`: `status`, then `update`. Tested on a repository that has drifted.
+3. `template`: `status`, then `update`. Tested on a repository that has drifted. `status` is built for tools made by
+   the new-tool skill (`src/template.rs`, `src/git.rs`). Left: whole copies that record `.template.toml`, `--json`,
+   then `update`.
 4. `setup-machine`: the five versions of `cloud-env-setup.sh` as one. List what differs between them first.
 5. `cross-lint`, with its stand-in C compiler.
 6. Each subcommand is done when the script is gone from the template and every copy has an issue or a pull request.
