@@ -48,7 +48,7 @@ A label can appear or go between the read and the write (Dependabot creates `dep
 request, and two runs can overlap). A create that GitHub refuses because the name is taken (a 422 whose one error is
 `already_exists` on `name`, as `gh label create --force` reads it) reads that label by name, which GitHub matches in
 any letter case, and changes it if it differs, keeping GitHub's name. A change that gets 404 creates the label with the
-file's name. Each repair is tried once for a label: if it fails too, the run stops, so two runs that undo each other
+file's name; GitHub also answers 404 when the token may not write labels, and then the create fails too and the run stops. Each repair is tried once for a label: if it fails too, the run stops, so two runs that undo each other
 cannot loop. A 422 for any other reason stops the run. The summary names the labels handled this way.
 
 A rate limit (a 429, or a 403 with `retry-after` or `x-ratelimit-remaining: 0`) on a read or a write is waited out and

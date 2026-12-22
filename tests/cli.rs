@@ -409,7 +409,7 @@ exit 0
         let e = err(&o);
         assert!(
             e.contains("HTTP 404")
-                && e.contains("deleted after the read, and creating it failed: gh exit status: 1: gh: Validation Failed"),
+                && e.contains("the token may not write labels; creating it failed: gh exit status: 1: gh: Validation Failed"),
             "{e}"
         );
         assert_eq!((calls(&f, "name=b"), calls(&f, "PATCH")), (1, 1), "{}", f.log());
@@ -424,6 +424,37 @@ exit 0
         assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
         assert!(err(&o).contains("created after the read, and reading it found none"), "{}", err(&o));
         assert!(!f.log().contains("PATCH") && !f.log().contains("name=c"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_token_that_may_not_write_is_not_reported_as_a_deleted_label() {
+        // GitHub answers 404, not 403, to a write by someone who may only read.
+        let f = Fake::new("no-write");
+        f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("gone-on", "--method ");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("or the token may not write labels") && e.contains("done: none"), "{e}");
+        assert_eq!(f.log().matches("--method").count(), 2, "one change, one create: {}", f.log());
+    }
+
+    #[test]
+    fn a_change_refused_other_than_by_404_creates_nothing() {
+        let f = Fake::new("patch-403");
+        f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("fail-on", "--method PATCH");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        assert!(!f.log().contains("POST"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_label_that_appeared_with_another_description_is_changed() {
+        let f = Fake::new("race-description");
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b").set("label-b", "b\t222222\told\n");
+        f.set("after-page-1", ABC);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(f.writes().contains("--method PATCH repos/o/r/labels/b "), "{}", f.writes());
     }
 
     #[test]

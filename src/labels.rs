@@ -329,7 +329,9 @@ fn update(repo: &Repo, have: &Label, want: &Label) -> Result<Done, String> {
     };
     match github::create(repo, want) {
         Ok(()) => Ok(Done::Recreated),
-        Err(e) => Err(format!("{missing}; it was deleted after the read, and creating it failed: {}", e.message())),
+        Err(e) => {
+            Err(format!("{missing}; it was deleted after the read, or the token may not write labels; creating it failed: {}", e.message()))
+        }
     }
 }
 
