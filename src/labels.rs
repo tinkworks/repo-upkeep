@@ -377,6 +377,10 @@ fn races(done: &[(String, Done)]) -> Vec<String> {
 }
 
 fn apply(repo: &Repo, want: &[Label], plan: &Plan) -> Exit {
+    if plan.changes.len() > 1 {
+        // `github` pauses a second before every write but the first; a label repaired after a race writes twice.
+        println!("writing {} labels one second apart, as GitHub asks: about {} s", plan.changes.len(), plan.changes.len() - 1);
+    }
     let mut done: Vec<(String, Done)> = Vec::new();
     for (i, change) in plan.changes.iter().enumerate() {
         let result = match change {
