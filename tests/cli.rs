@@ -513,7 +513,13 @@ mod template {
             if !args.contains(&"--template") {
                 cmd.arg("--template").arg(&self.template);
             }
-            cmd.args(args).current_dir(dir).env("TMPDIR", self.dir.join("tmp")).output().expect("run repo-upkeep")
+            // The scratch folder may sit inside a checkout (CI's target/ does): git must not climb out into it.
+            cmd.args(args)
+                .current_dir(dir)
+                .env("TMPDIR", self.dir.join("tmp"))
+                .env("GIT_CEILING_DIRECTORIES", &self.dir)
+                .output()
+                .expect("run repo-upkeep")
         }
 
         fn run(&self) -> Output {
