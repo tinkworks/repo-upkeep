@@ -23,27 +23,46 @@ mod labels {
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
-    /// Serves `page-N` as `gh --jq` would print it (`after-page-N` once a write was made), fails a read of page N if
-    /// `read-fail-N` exists, and fails any write whose arguments contain the text of `fail-on`.
+    /// Answers as `gh api --include` does: a status line and headers, then the body. Serves `page-N` as `gh --jq` would
+    /// print it (`after-page-N` once a write was made), fails a read of page N if `read-fail-N` exists, and fails any
+    /// write whose arguments contain the text of `fail-on`. A call whose arguments contain the text of `limit-on` is
+    /// refused `limit-times` times (default once) with the status in `limit-status` and the headers in `limit-headers`;
+    /// a refused write is not recorded in `writes`.
     const FAKE_GH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 dir=$FAKE_DIR
 echo "$*" >> "$dir/log"
 echo "GH_HOST=${GH_HOST-unset} GH_REPO=${GH_REPO-unset}" >> "$dir/env"
+status() { printf 'HTTP/2.0 %s\nContent-Type: application/json; charset=utf-8\r\n' "$1"; }
+if [ -f "$dir/limit-on" ]; then
+  case "$*" in *"$(cat "$dir/limit-on")"*)
+    count=$(cat "$dir/limit-count" 2>/dev/null || echo 0)
+    if [ "$count" -lt "$(cat "$dir/limit-times" 2>/dev/null || echo 1)" ]; then
+      echo $((count + 1)) > "$dir/limit-count"
+      status "$(cat "$dir/limit-status")"
+      while IFS= read -r h; do printf '%s\r\n' "$h"; done < "$dir/limit-headers"
+      printf '\r\n{"message":"You have exceeded a secondary rate limit."}'
+      echo "gh: You have exceeded a secondary rate limit. (HTTP $(cut -d' ' -f1 "$dir/limit-status"))" >&2
+      exit 1
+    fi ;;
+  esac
+fi
 n=
 for a in "$@"; do
   case $a in *'&page='*) n=${a##*&page=} ;; esac
 done
 if [ -n "$n" ]; then
-  if [ -f "$dir/read-fail-$n" ]; then cat "$dir/read-fail-$n" >&2; exit 1; fi
+  if [ -f "$dir/read-fail-$n" ]; then status '403 Forbidden'; printf '\r\n'; cat "$dir/read-fail-$n" >&2; exit 1; fi
+  status '200 OK'; printf '\r\n'
   if [ -f "$dir/writes" ] && [ -f "$dir/after-page-$n" ]; then cat "$dir/after-page-$n"; exit 0; fi
   if [ -f "$dir/page-$n" ]; then cat "$dir/page-$n"; fi
   exit 0
 fi
-echo "$*" >> "$dir/writes"
 if [ -f "$dir/fail-on" ]; then
-  case "$*" in *"$(cat "$dir/fail-on")"*) echo "gh: Forbidden (HTTP 403)" >&2; exit 1 ;; esac
+  case "$*" in *"$(cat "$dir/fail-on")"*) status '403 Forbidden'; printf '\r\n'; echo "gh: Forbidden (HTTP 403)" >&2; exit 1 ;; esac
 fi
+echo "$*" >> "$dir/writes"
+status '201 Created'; printf '\r\n'
 exit 0
 "#;
 
@@ -124,7 +143,7 @@ exit 0
         let log = f.log();
         assert!(log.lines().count() >= 4, "{log}");
         for line in log.lines() {
-            assert!(line.starts_with("api --hostname github.com "), "{line}");
+            assert!(line.starts_with("api --hostname github.com --include "), "{line}");
         }
         assert!(f.writes().contains("POST"), "{}", f.writes());
         for line in f.envs().lines() {
@@ -288,6 +307,85 @@ exit 0
         assert!(e.contains("not tried: \"c\""), "{e}");
         assert!(e.contains("403"), "{e}");
         assert!(!f.writes().contains("name=c"), "{}", f.writes());
+    }
+
+    const ABC: &str = "a\t111111\tA\nb\t222222\tB\nc\t333333\tC\n";
+
+    /// Labels a, b and c to create, the write of b refused as `status` with `headers`, `times` times.
+    fn limited(name: &str, status: &str, headers: &str, times: u32) -> Fake {
+        let f = Fake::new(name);
+        f.set("labels.tsv", ABC).set("page-1", "").set("after-page-1", ABC);
+        f.set("limit-on", "name=b").set("limit-status", status).set("limit-headers", headers).set("limit-times", &times.to_string());
+        f
+    }
+
+    fn tries_of_b(f: &Fake) -> usize {
+        f.log().lines().filter(|l| l.contains("name=b")).count()
+    }
+
+    #[test]
+    fn a_write_refused_with_429_is_sent_again_and_the_run_ends_with_0() {
+        // `Retry-After: 0` keeps the test from waiting; the waits themselves are tested with a fake sleeper in github.rs.
+        let f = limited("rate-limit-429", "429 Too Many Requests", "Retry-After: 0\n", 1);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("GitHub limits the rate (HTTP 429); waiting 0 s, then try 2 of 4"), "{}", err(&o));
+        assert_eq!(tries_of_b(&f), 2, "{}", f.log());
+        let w = f.writes();
+        assert_eq!(w.lines().count(), 3, "{w}");
+        assert!(out(&o).contains("changed: \"a\", \"b\", \"c\""), "{}", out(&o));
+    }
+
+    #[test]
+    fn a_403_that_says_the_limit_is_used_up_is_sent_again() {
+        let f = limited("rate-limit-403", "403 Forbidden", "Retry-After: 0\nX-Ratelimit-Remaining: 0\n", 2);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(tries_of_b(&f), 3, "{}", f.log());
+    }
+
+    #[test]
+    fn any_other_403_still_stops_at_once() {
+        let f = limited("other-403", "403 Forbidden", "X-Ratelimit-Remaining: 4999\nX-Ratelimit-Reset: 1\n", 1);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        assert_eq!(tries_of_b(&f), 1, "{}", f.log());
+        assert!(!err(&o).contains("waiting"), "{}", err(&o));
+    }
+
+    #[test]
+    fn when_the_tries_run_out_it_says_what_was_done_and_what_was_not() {
+        let f = limited("rate-limit-cap", "429 Too Many Requests", "Retry-After: 0\n", 99);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("still limits the rate after 4 tries"), "{e}");
+        assert!(e.contains("done: \"a\"") && e.contains("failed: \"b\"") && e.contains("not tried: \"c\""), "{e}");
+        assert_eq!(tries_of_b(&f), 4, "{}", f.log());
+        assert!(!f.log().contains("name=c"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_wait_longer_than_the_cap_stops_at_once_without_waiting() {
+        let f = limited("rate-limit-long", "403 Forbidden", "X-Ratelimit-Remaining: 0\nX-Ratelimit-Reset: 99999999999\n", 1);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("longer than the 300 s this waits") && e.contains("not tried: \"c\""), "{e}");
+        assert_eq!(tries_of_b(&f), 1, "{}", f.log());
+    }
+
+    #[test]
+    fn a_rate_limited_read_is_sent_again() {
+        let f = Fake::new("rate-limit-read");
+        f.set("page-1", ALL_THREE)
+            .set("limit-on", "&page=1")
+            .set("limit-status", "429 Too Many Requests")
+            .set("limit-headers", "Retry-After: 0\n");
+        let o = f.run(&[]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("no difference"), "{}", out(&o));
+        assert_eq!(f.log().lines().filter(|l| l.contains("&page=1")).count(), 2, "{}", f.log());
     }
 
     #[test]

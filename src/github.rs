@@ -4,6 +4,8 @@
 //! needs no HTTP or JSON crate. The answer is cut down to tab-separated rows by `gh`'s own `--jq`.
 
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::labels::{Label, is_color, show};
 
@@ -101,10 +103,26 @@ fn user_is_plain(user: &str, password_allowed: bool) -> bool {
     }
 }
 
-/// Runs `gh api` and returns what it printed.
+/// Runs `gh api` and returns the body it printed. A rate-limited request is sent again after the wait GitHub asks for.
 fn gh(args: &[&str]) -> Result<String, String> {
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    #[expect(clippy::disallowed_methods, reason = "a rate limit names a time to wait, and no event marks its end")]
+    let sleep = thread::sleep;
+    with_retries(|| run_gh(args), sleep, now)
+}
+
+/// What one run of `gh api --include` gave.
+struct Ran {
+    ok: bool,
+    exit: String,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn run_gh(args: &[&str]) -> Result<Ran, String> {
     let out = Command::new("gh")
-        .args(["api", "--hostname", HOST])
+        // `--include` prints the status line and the headers before the body, also on an error and with `--silent`.
+        .args(["api", "--hostname", HOST, "--include"])
         .args(args)
         // `GH_HOST` and `GH_REPO` would otherwise steer gh elsewhere; the explicit host and endpoint decide.
         .env_remove("GH_HOST")
@@ -112,13 +130,116 @@ fn gh(args: &[&str]) -> Result<String, String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("cannot run gh: {e}"))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
+    Ok(Ran { ok: out.status.success(), exit: out.status.to_string(), stdout: out.stdout, stderr: out.stderr })
+}
+
+/// A request is sent at most this many times.
+const MAX_TRIES: u32 = 4;
+/// The longest one wait. GitHub asking for longer (a primary limit can reset an hour later) stops the run at once.
+const MAX_WAIT: Duration = Duration::from_secs(300);
+/// The wait when GitHub names none, doubled on each further try: "wait for at least one minute".
+const DEFAULT_WAIT: Duration = Duration::from_secs(60);
+
+/// Runs `run` until it succeeds, fails other than by a rate limit, or a cap is reached. Every wait goes through `sleep`.
+fn with_retries(
+    mut run: impl FnMut() -> Result<Ran, String>,
+    mut sleep: impl FnMut(Duration),
+    now: impl Fn() -> u64,
+) -> Result<String, String> {
+    let mut tries = 1;
+    loop {
+        let ran = run()?;
+        let response = String::from_utf8(ran.stdout)
+            .map_err(|_| "gh printed text that is not UTF-8".to_string())
+            .and_then(|text| Response::parse(&text));
+        if ran.ok {
+            return response.map(|r| r.body);
+        }
+        let said = String::from_utf8_lossy(&ran.stderr);
         let said = said.trim();
         let said = if said.is_empty() { "no message".to_string() } else { show(said) };
-        return Err(format!("gh {}: {said}", out.status));
+        let message = format!("gh {}: {said}", ran.exit);
+        let Some((status, wait)) = response.ok().and_then(|r| r.rate_limit_wait(now(), tries).map(|w| (r.status, w))) else {
+            return Err(message);
+        };
+        if wait > MAX_WAIT {
+            return Err(format!(
+                "{message}; GitHub limits the rate and asks for a wait of {} s, longer than the {} s this waits; run again later",
+                wait.as_secs(),
+                MAX_WAIT.as_secs()
+            ));
+        }
+        if tries == MAX_TRIES {
+            return Err(format!("{message}; GitHub still limits the rate after {MAX_TRIES} tries; run again later"));
+        }
+        tries += 1;
+        eprintln!("repo-upkeep: GitHub limits the rate (HTTP {status}); waiting {} s, then try {tries} of {MAX_TRIES}", wait.as_secs());
+        sleep(wait);
     }
-    String::from_utf8(out.stdout).map_err(|_| "gh printed text that is not UTF-8".to_string())
+}
+
+/// What `gh api --include` printed: the status line, the headers, then the body.
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Response {
+    fn parse(text: &str) -> Result<Self, String> {
+        let mut rest = text;
+        let mut head = Vec::new();
+        // gh ends the status line with `\n` and each header with `\r\n`, then writes an empty line.
+        loop {
+            let (line, after) = rest.split_once('\n').ok_or("gh printed no response headers")?;
+            rest = after;
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() {
+                break;
+            }
+            head.push(line);
+        }
+        let status = head
+            .first()
+            .and_then(|line| line.strip_prefix("HTTP/"))
+            .and_then(|line| line.split(' ').nth(1))
+            .and_then(|code| code.parse().ok())
+            .ok_or("gh printed no HTTP status line")?;
+        let headers = head[1..]
+            .iter()
+            .filter_map(|line| line.split_once(':'))
+            .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+            .collect();
+        Ok(Self { status, headers, body: rest.to_string() })
+    }
+
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// How long GitHub asks to wait before `tries + 1`, if this answer is a rate limit: a 429, or a 403 with
+    /// `retry-after` or `x-ratelimit-remaining: 0`. Any other 403 is not one. `now` is in seconds since 1970.
+    fn rate_limit_wait(&self, now: u64, tries: u32) -> Option<Duration> {
+        let retry_after = self.header("retry-after");
+        let exhausted = self.header("x-ratelimit-remaining") == Some("0");
+        let limited = match self.status {
+            429 => true,
+            403 => retry_after.is_some() || exhausted,
+            _ => false,
+        };
+        if !limited {
+            return None;
+        }
+        if let Some(secs) = retry_after.and_then(|v| v.parse::<u64>().ok()) {
+            return Some(Duration::from_secs(secs));
+        }
+        if let Some(reset) = self.header("x-ratelimit-reset").filter(|_| exhausted).and_then(|v| v.parse::<u64>().ok()) {
+            // One second more, as the reset is a whole second and the clocks may differ by part of one.
+            return Some(Duration::from_secs(reset.saturating_sub(now).saturating_add(1)));
+        }
+        Some(DEFAULT_WAIT.saturating_mul(2u32.saturating_pow(tries.saturating_sub(1))))
+    }
 }
 
 /// All labels of the repository. Every page is read; any failure is an error, never a shorter list.
@@ -343,6 +464,135 @@ mod tests {
         for bad in ["bug\td73a4a", "bug\td73a4a\tx\ty", "bug\tnothex\tx", "\td73a4a\tx", "<html>"] {
             assert!(parse_rows(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// An answer as `gh api --include` prints it.
+    fn answer(status: &str, headers: &[&str], body: &str) -> String {
+        let mut out = format!("HTTP/2.0 {status}\n");
+        for h in headers {
+            out.push_str(&format!("{h}\r\n"));
+        }
+        out.push_str(&format!("\r\n{body}"));
+        out
+    }
+
+    fn wait(status: &str, headers: &[&str], tries: u32) -> Option<u64> {
+        Response::parse(&answer(status, headers, "")).unwrap().rate_limit_wait(1_000, tries).map(|d| d.as_secs())
+    }
+
+    #[test]
+    fn reads_the_status_headers_and_body() {
+        let r = Response::parse(&answer("200 OK", &["Content-Type: a", "X-Ratelimit-Remaining: 4999"], "bug\t\r\n\r\nx\n")).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("x-ratelimit-remaining"), Some("4999"));
+        assert_eq!(r.body, "bug\t\r\n\r\nx\n");
+        assert_eq!(Response::parse("HTTP/2.0 204 No Content\n\r\n").unwrap().body, "");
+        for bad in ["", "bug\td73a4a\tx\n", "HTTP/2.0 200 OK\r\nX: y\r\n", "HTTP/2.0 OK\n\r\n", "\r\n"] {
+            assert!(Response::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_a_rate_limit_and_how_long_to_wait() {
+        // (status, headers, tries so far, wait in seconds); the clock reads 1000.
+        let cases: &[(&str, &[&str], u32, Option<u64>)] = &[
+            ("429 Too Many Requests", &["Retry-After: 30"], 1, Some(30)),
+            ("429 Too Many Requests", &["Retry-After: 0"], 1, Some(0)),
+            ("403 Forbidden", &["Retry-After: 45"], 1, Some(45)),
+            ("403 Forbidden", &["X-Ratelimit-Remaining: 0", "X-Ratelimit-Reset: 1100"], 1, Some(101)),
+            // retry-after first, as GitHub says.
+            ("403 Forbidden", &["Retry-After: 5", "X-Ratelimit-Remaining: 0", "X-Ratelimit-Reset: 1100"], 1, Some(5)),
+            // A reset that is past: one second.
+            ("429 Too Many Requests", &["X-Ratelimit-Remaining: 0", "X-Ratelimit-Reset: 10"], 1, Some(1)),
+            // A reset far ahead is returned as it is; the caller refuses to wait that long.
+            ("403 Forbidden", &["X-Ratelimit-Remaining: 0", "X-Ratelimit-Reset: 4600"], 1, Some(3601)),
+            // No header, or one that is not a number of seconds: a minute, doubled for each further try.
+            ("429 Too Many Requests", &[], 1, Some(60)),
+            ("429 Too Many Requests", &[], 3, Some(240)),
+            ("429 Too Many Requests", &["Retry-After: Wed, 21 Oct 2026 07:28:00 GMT"], 1, Some(60)),
+            ("403 Forbidden", &["Retry-After: soon"], 2, Some(120)),
+            ("403 Forbidden", &["Retry-After: -5"], 1, Some(60)),
+            ("403 Forbidden", &["X-Ratelimit-Remaining: 0"], 1, Some(60)),
+            ("403 Forbidden", &["X-Ratelimit-Remaining: 0", "X-Ratelimit-Reset: later"], 1, Some(60)),
+            // A reset without the limit used up is not a rate limit, and 429 waits a minute.
+            ("429 Too Many Requests", &["X-Ratelimit-Remaining: 7", "X-Ratelimit-Reset: 1100"], 1, Some(60)),
+            // Any other 403, and other statuses, are not a rate limit.
+            ("403 Forbidden", &[], 1, None),
+            ("403 Forbidden", &["X-Ratelimit-Remaining: 4999", "X-Ratelimit-Reset: 1100"], 1, None),
+            ("403 Forbidden", &["X-Ratelimit-Remaining: zero"], 1, None),
+            ("404 Not Found", &["Retry-After: 1"], 1, None),
+            ("500 Internal Server Error", &["X-Ratelimit-Remaining: 0"], 1, None),
+        ];
+        for (status, headers, tries, want) in cases {
+            assert_eq!(wait(status, headers, *tries), *want, "{status} {headers:?} try {tries}");
+        }
+    }
+
+    /// Runs `with_retries` against answers given in order, with a fake sleeper. Returns the result, the runs and the waits.
+    fn retried(answers: &[(bool, String)]) -> (Result<String, String>, usize, Vec<u64>) {
+        let mut runs = 0;
+        let mut waits = Vec::new();
+        let result = with_retries(
+            || {
+                let (ok, stdout) = answers.get(runs).cloned().expect("asked more often than the test answers");
+                runs += 1;
+                Ok(Ran { ok, exit: "exit status: 1".into(), stdout: stdout.into_bytes(), stderr: b"gh: limited (HTTP 429)\n".to_vec() })
+            },
+            |d: Duration| waits.push(d.as_secs()),
+            || 1_000,
+        );
+        (result, runs, waits)
+    }
+
+    fn limited(retry_after: &str) -> (bool, String) {
+        (false, answer("429 Too Many Requests", &[&format!("Retry-After: {retry_after}")], "{}"))
+    }
+
+    #[test]
+    fn a_rate_limited_request_is_sent_again_after_the_wait() {
+        let (result, runs, waits) = retried(&[limited("7"), limited("bad"), (true, answer("200 OK", &[], "bug\n"))]);
+        assert_eq!(result, Ok("bug\n".to_string()));
+        assert_eq!(runs, 3);
+        assert_eq!(waits, [7, 120]);
+    }
+
+    #[test]
+    fn the_tries_are_capped() {
+        let (result, runs, waits) = retried(&vec![limited("1"); 10]);
+        let e = result.unwrap_err();
+        assert!(e.contains("HTTP 429") && e.contains("after 4 tries"), "{e}");
+        assert_eq!(runs, 4);
+        assert_eq!(waits, [1, 1, 1]);
+    }
+
+    #[test]
+    fn a_wait_longer_than_the_cap_stops_at_once() {
+        let (result, runs, waits) = retried(&[limited("301"), limited("1")]);
+        let e = result.unwrap_err();
+        assert!(e.contains("a wait of 301 s, longer than the 300 s"), "{e}");
+        assert_eq!((runs, waits.len()), (1, 0));
+        let (result, _, waits) = retried(&[limited("300"), (true, answer("200 OK", &[], ""))]);
+        assert_eq!((result, waits), (Ok(String::new()), vec![300]));
+    }
+
+    #[test]
+    fn any_other_failure_stops_at_once() {
+        for answer in [
+            answer("403 Forbidden", &["X-Ratelimit-Remaining: 12"], "{}"),
+            answer("502 Bad Gateway", &["Retry-After: 1"], ""),
+            // gh failed before an answer came: nothing printed.
+            String::new(),
+        ] {
+            let (result, runs, waits) = retried(&[(false, answer.clone()), limited("1")]);
+            assert_eq!(result, Err("gh exit status: 1: gh: limited (HTTP 429)".to_string()), "{answer:?}");
+            assert_eq!((runs, waits.len()), (1, 0), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn success_without_a_status_line_is_an_error() {
+        let (result, _, _) = retried(&[(true, "bug\td73a4a\tx\n".to_string())]);
+        assert!(result.unwrap_err().contains("no response headers"));
     }
 
     #[test]
