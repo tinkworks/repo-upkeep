@@ -285,33 +285,106 @@ pub(crate) fn run(args: &Args) -> Exit {
     apply(&repo, &want, &plan)
 }
 
+/// What became of one planned change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// Written as planned.
+    Written,
+    /// To create, but created after the read: changed to the file's color and description.
+    AppearedChanged,
+    /// To create, but created after the read, already as the file says: nothing written.
+    AppearedSame,
+    /// To change, but deleted after the read: created.
+    Recreated,
+}
+
+/// Creates a label. If GitHub has one of that name by now, that one is read and changed if it differs: once, so two
+/// runs that undo each other cannot loop. GitHub's name is kept, as for any change.
+fn create(repo: &Repo, want: &Label) -> Result<Done, String> {
+    let taken = match github::create(repo, want) {
+        Ok(()) => return Ok(Done::Written),
+        Err(github::Refused::Exists(e)) => e,
+        Err(other) => return Err(other.message().to_string()),
+    };
+    let have = match github::read_label(repo, &want.name) {
+        Ok(Some(have)) => have,
+        Ok(None) => return Err(format!("{taken}; it was created after the read, and reading it found none")),
+        Err(e) => return Err(format!("{taken}; it was created after the read, and reading it failed: {e}")),
+    };
+    if have.color == want.color && have.description == want.description {
+        return Ok(Done::AppearedSame);
+    }
+    match github::update(repo, &have.name, want) {
+        Ok(()) => Ok(Done::AppearedChanged),
+        Err(e) => Err(format!("{taken}; it was created after the read, and changing it failed: {}", e.message())),
+    }
+}
+
+/// Changes the label GitHub has as `have`. If it is gone by now, it is created with the file's name: once.
+fn update(repo: &Repo, have: &Label, want: &Label) -> Result<Done, String> {
+    let missing = match github::update(repo, &have.name, want) {
+        Ok(()) => return Ok(Done::Written),
+        Err(github::Refused::Missing(e)) => e,
+        Err(other) => return Err(other.message().to_string()),
+    };
+    match github::create(repo, want) {
+        Ok(()) => Ok(Done::Recreated),
+        Err(e) => {
+            Err(format!("{missing}; it was deleted after the read, or the token may not write labels; creating it failed: {}", e.message()))
+        }
+    }
+}
+
+/// One line for each kind of change that found GitHub other than read, naming its labels.
+fn races(done: &[(String, Done)]) -> Vec<String> {
+    [
+        (Done::AppearedChanged, "created after the read, so changed instead"),
+        (Done::AppearedSame, "created after the read, already as the file says, so not written"),
+        (Done::Recreated, "deleted after the read, so created again"),
+    ]
+    .iter()
+    .filter_map(|(kind, what)| {
+        let names: Vec<String> = done.iter().filter(|(_, d)| d == kind).map(|(name, _)| name.clone()).collect();
+        (!names.is_empty()).then(|| format!("{what}: {}", names.join(", ")))
+    })
+    .collect()
+}
+
 fn apply(repo: &Repo, want: &[Label], plan: &Plan) -> Exit {
-    let mut done: Vec<String> = Vec::new();
+    let mut done: Vec<(String, Done)> = Vec::new();
     for (i, change) in plan.changes.iter().enumerate() {
         let result = match change {
-            Change::Create(label) => github::create(repo, label),
-            Change::Update(have, label) => github::update(repo, &have.name, label),
+            Change::Create(label) => create(repo, label),
+            Change::Update(have, label) => update(repo, have, label),
         };
         match result {
-            Ok(()) => done.push(q(change.name())),
+            Ok(d) => done.push((q(change.name()), d)),
             Err(e) => {
                 let left: Vec<String> = plan.changes[i + 1..].iter().map(|c| q(c.name())).collect();
+                let names: Vec<String> = done.iter().map(|(name, _)| name.clone()).collect();
                 eprintln!("repo-upkeep: stopped at {}: {e}", q(change.name()));
-                eprintln!("  done: {}", list(&done));
+                eprintln!("  done: {}", list(&names));
+                for line in races(&done) {
+                    eprintln!("  {line}");
+                }
                 eprintln!("  failed: {}", q(change.name()));
                 eprintln!("  not tried: {}", list(&left));
                 return Exit::ApplyFailed;
             }
         }
     }
-    println!("changed: {}", done.join(", "));
+    let written: Vec<String> = done.iter().filter(|(_, d)| *d != Done::AppearedSame).map(|(name, _)| name.clone()).collect();
+    println!("changed: {}", list(&written));
+    for line in races(&done) {
+        println!("{line}");
+    }
     let have = match github::read_labels(repo) {
         Ok(have) => have,
         Err(e) => {
             return fail(Exit::CannotRead, &format!("the changes were made, but reading {} again failed: {e}", repo.as_str()));
         }
     };
-    println!("GitHub now has {} labels; the ones just written:", have.len());
+    println!("GitHub now has {} labels; the ones planned:", have.len());
     for change in &plan.changes {
         let key = change.name().to_lowercase();
         match have.iter().find(|l| l.name.to_lowercase() == key) {

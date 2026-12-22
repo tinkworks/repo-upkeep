@@ -24,10 +24,12 @@ mod labels {
     use std::process::{Command, Output};
 
     /// Answers as `gh api --include` does: a status line and headers, then the body. Serves `page-N` as `gh --jq` would
-    /// print it (`after-page-N` once a write was made), fails a read of page N if `read-fail-N` exists, and fails any
-    /// write whose arguments contain the text of `fail-on`. A call whose arguments contain the text of `limit-on` is
-    /// refused `limit-times` times (default once) with the status in `limit-status` and the headers in `limit-headers`;
-    /// a refused write is not recorded in `writes`.
+    /// print it (`after-page-N`, if there is one, on every read of page N after the first), fails a read of page N if
+    /// `read-fail-N` exists, and serves a read of one label from `label-NAME`, or 404 without it. Fails any write whose
+    /// arguments contain the text of `fail-on` with 403; of `exists-on` with GitHub's 422 for a taken name; of
+    /// `gone-on` with 404; of `invalid-on` with a 422 for a bad color. A call whose arguments contain the text of
+    /// `limit-on` is refused `limit-times` times (default once) with the status in `limit-status` and the headers in
+    /// `limit-headers`. A refused write is not recorded in `writes`.
     const FAKE_GH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 dir=$FAKE_DIR
@@ -54,13 +56,31 @@ done
 if [ -n "$n" ]; then
   if [ -f "$dir/read-fail-$n" ]; then status '403 Forbidden'; printf '\r\n'; cat "$dir/read-fail-$n" >&2; exit 1; fi
   status '200 OK'; printf '\r\n'
-  if [ -f "$dir/writes" ] && [ -f "$dir/after-page-$n" ]; then cat "$dir/after-page-$n"; exit 0; fi
+  if [ -f "$dir/read-$n" ] && [ -f "$dir/after-page-$n" ]; then cat "$dir/after-page-$n"; exit 0; fi
+  touch "$dir/read-$n"
   if [ -f "$dir/page-$n" ]; then cat "$dir/page-$n"; fi
   exit 0
 fi
-if [ -f "$dir/fail-on" ]; then
-  case "$*" in *"$(cat "$dir/fail-on")"*) status '403 Forbidden'; printf '\r\n'; echo "gh: Forbidden (HTTP 403)" >&2; exit 1 ;; esac
-fi
+case " $* " in *' --method '*) ;; *)
+  name=
+  for a in "$@"; do
+    case $a in repos/*/labels/*) name=${a##*/} ;; esac
+  done
+  if [ -f "$dir/label-$name" ]; then status '200 OK'; printf '\r\n'; cat "$dir/label-$name"; exit 0; fi
+  status '404 Not Found'; printf '\r\n{"message":"Not Found","status":"404"}'; echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+esac
+refuse() {
+  [ -f "$dir/$1" ] || return 0
+  case "$5" in *"$(cat "$dir/$1")"*) status "$2"; printf '\r\n%s' "$3"; echo "gh: $4" >&2; exit 1 ;; esac
+}
+refuse fail-on '403 Forbidden' '{"message":"Forbidden"}' 'Forbidden (HTTP 403)' "$*"
+refuse exists-on '422 Unprocessable Entity' \
+  '{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}],"status":"422"}' \
+  'Validation Failed (HTTP 422)' "$*"
+refuse gone-on '404 Not Found' '{"message":"Not Found","status":"404"}' 'Not Found (HTTP 404)' "$*"
+refuse invalid-on '422 Unprocessable Entity' \
+  '{"message":"Validation Failed","errors":[{"resource":"Label","code":"invalid","field":"color"}],"status":"422"}' \
+  'Validation Failed (HTTP 422)' "$*"
 echo "$*" >> "$dir/writes"
 status '201 Created'; printf '\r\n'
 exit 0
@@ -224,7 +244,7 @@ exit 0
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         let w = f.writes();
-        assert!(w.contains("--method POST --silent repos/o/r/labels -f name=new-one -f color=111111 -f description=New"), "{w}");
+        assert!(w.contains("--method POST repos/o/r/labels -f name=new-one -f color=111111 -f description=New"), "{w}");
         assert_eq!(w.lines().count(), 1, "only the missing label is written: {w}");
         assert!(out(&o).contains("GitHub now has 3 labels"), "{}", out(&o));
     }
@@ -237,7 +257,7 @@ exit 0
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         let w = f.writes();
-        assert!(w.contains("--method PATCH --silent repos/o/r/labels/Bug -f color=d73a4a -f description=Something is broken"), "{w}");
+        assert!(w.contains("--method PATCH repos/o/r/labels/Bug -f color=d73a4a -f description=Something is broken"), "{w}");
         assert!(!w.contains("new_name"), "{w}");
         assert!(out(&o).contains("note \"bug\": GitHub has it as \"Bug\""), "{}", out(&o));
     }
@@ -310,6 +330,147 @@ exit 0
     }
 
     const ABC: &str = "a\t111111\tA\nb\t222222\tB\nc\t333333\tC\n";
+
+    /// The calls whose arguments contain `text`.
+    fn calls(f: &Fake, text: &str) -> usize {
+        f.log().lines().filter(|l| l.contains(text)).count()
+    }
+
+    #[test]
+    fn a_label_created_after_the_read_is_changed_instead() {
+        let f = Fake::new("race-created");
+        // Someone created it as "B" in the meantime: GitHub's name is kept, and the read by name finds it in any case.
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b").set("label-b", "B\t000000\told\n");
+        f.set("after-page-1", "a\t111111\tA\nB\t222222\tB\nc\t333333\tC\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        let w = f.writes();
+        assert!(w.contains("--method PATCH repos/o/r/labels/B -f color=222222 -f description=B"), "{w}");
+        assert_eq!(w.lines().count(), 3, "a and c created, B changed: {w}");
+        assert_eq!(calls(&f, "--method POST repos/o/r/labels -f name=b"), 1, "{}", f.log());
+        let s = out(&o);
+        assert!(s.contains("changed: \"a\", \"b\", \"c\"\n"), "{s}");
+        assert!(s.contains("created after the read, so changed instead: \"b\"\n"), "{s}");
+        assert!(s.contains("no difference"), "{s}");
+    }
+
+    #[test]
+    fn a_label_created_after_the_read_as_the_file_says_is_not_written() {
+        let f = Fake::new("race-created-same");
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b").set("label-b", "b\t222222\tB\n");
+        f.set("after-page-1", ABC);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(!f.log().contains("PATCH"), "{}", f.log());
+        let s = out(&o);
+        assert!(s.contains("changed: \"a\", \"c\"\n"), "{s}");
+        assert!(s.contains("created after the read, already as the file says, so not written: \"b\"\n"), "{s}");
+    }
+
+    #[test]
+    fn a_label_deleted_after_the_read_is_created_again() {
+        let f = Fake::new("race-deleted");
+        f.set("labels.tsv", ABC).set("page-1", "a\t111111\tA\nB\t000000\told\nc\t333333\tC\n").set("gone-on", "labels/B ");
+        f.set("after-page-1", ABC);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        // Created with the file's name: GitHub's is gone.
+        assert_eq!(
+            f.writes(),
+            "api --hostname github.com --include --method POST repos/o/r/labels -f name=b -f color=222222 -f description=B\n"
+        );
+        let s = out(&o);
+        assert!(s.contains("deleted after the read, so created again: \"B\"\n"), "{s}");
+        assert!(s.contains("no difference"), "{s}");
+    }
+
+    #[test]
+    fn each_repair_is_tried_once() {
+        // Created after the read, then deleted before the change: the run stops rather than create it again.
+        let f = Fake::new("race-twice-created");
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b").set("label-b", "b\t000000\told\n");
+        f.set("gone-on", "labels/b ");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(
+            e.contains("HTTP 422") && e.contains("created after the read, and changing it failed: gh exit status: 1: gh: Not Found"),
+            "{e}"
+        );
+        assert!(e.contains("done: \"a\"") && e.contains("failed: \"b\"") && e.contains("not tried: \"c\""), "{e}");
+        assert_eq!((calls(&f, "name=b"), calls(&f, "PATCH repos/o/r/labels/b ")), (1, 1), "{}", f.log());
+
+        // Deleted after the read, then created by someone else before the create: the run stops rather than change it.
+        let f = Fake::new("race-twice-deleted");
+        f.set("labels.tsv", ABC).set("page-1", "a\t111111\tA\nb\t000000\told\nc\t333333\tC\n");
+        f.set("gone-on", "labels/b ").set("exists-on", "name=b").set("label-b", "b\t000000\told\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(
+            e.contains("HTTP 404")
+                && e.contains("the token may not write labels; creating it failed: gh exit status: 1: gh: Validation Failed"),
+            "{e}"
+        );
+        assert_eq!((calls(&f, "name=b"), calls(&f, "PATCH")), (1, 1), "{}", f.log());
+        assert_eq!(calls(&f, "--jq [.name"), 0, "the label is not read: {}", f.log());
+    }
+
+    #[test]
+    fn a_label_said_to_exist_and_not_found_stops_the_run() {
+        let f = Fake::new("race-not-found");
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        assert!(err(&o).contains("created after the read, and reading it found none"), "{}", err(&o));
+        assert!(!f.log().contains("PATCH") && !f.log().contains("name=c"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_token_that_may_not_write_is_not_reported_as_a_deleted_label() {
+        // GitHub answers 404, not 403, to a write by someone who may only read.
+        let f = Fake::new("no-write");
+        f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("gone-on", "--method ");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("or the token may not write labels") && e.contains("done: none"), "{e}");
+        assert_eq!(f.log().matches("--method").count(), 2, "one change, one create: {}", f.log());
+    }
+
+    #[test]
+    fn a_change_refused_other_than_by_404_creates_nothing() {
+        let f = Fake::new("patch-403");
+        f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("fail-on", "--method PATCH");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        assert!(!f.log().contains("POST"), "{}", f.log());
+    }
+
+    #[test]
+    fn a_label_that_appeared_with_another_description_is_changed() {
+        let f = Fake::new("race-description");
+        f.set("labels.tsv", ABC).set("page-1", "").set("exists-on", "name=b").set("label-b", "b\t222222\told\n");
+        f.set("after-page-1", ABC);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(f.writes().contains("--method PATCH repos/o/r/labels/b "), "{}", f.writes());
+    }
+
+    #[test]
+    fn a_422_for_another_reason_still_stops_the_run() {
+        let f = Fake::new("other-422");
+        f.set("labels.tsv", ABC).set("page-1", "").set("invalid-on", "name=b");
+        // a was created after the read, as the file says: the failure report names it so.
+        f.set("exists-on", "name=a").set("label-a", "a\t111111\tA\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("stopped at \"b\": gh exit status: 1: gh: Validation Failed (HTTP 422)\n"), "{e}");
+        assert!(e.contains("  done: \"a\"\n  created after the read, already as the file says, so not written: \"a\"\n"), "{e}");
+        assert!(e.contains("not tried: \"c\""), "{e}");
+        assert_eq!(calls(&f, "labels/b"), 0, "b is not read or changed: {}", f.log());
+    }
 
     /// Labels a, b and c to create, the write of b refused as `status` with `headers`, `times` times.
     fn limited(name: &str, status: &str, headers: &str, times: u32) -> Fake {
