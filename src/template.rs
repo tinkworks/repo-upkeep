@@ -510,13 +510,18 @@ enum Record {
     Unknown(String),
 }
 
+/// The commit is the hex digits after the first `@`, ended by the end of the subject, a comma or white space: words may
+/// follow it (`, with mek's pull-request pipeline`).
 fn record(subjects: &[String]) -> Record {
     let found: BTreeSet<&str> = subjects
         .iter()
         .filter_map(|s| s.strip_prefix(RECORD))
-        .filter_map(|s| s.rsplit_once('@'))
-        .map(|(_, commit)| commit.trim())
-        .filter(|c| (7..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        .filter_map(|s| s.split_once('@'))
+        .filter_map(|(_, rest)| {
+            let (commit, after) = rest.split_at(rest.find(|c: char| !c.is_ascii_hexdigit()).unwrap_or(rest.len()));
+            (after.is_empty() || after.starts_with(|c: char| c == ',' || c.is_whitespace())).then_some(commit)
+        })
+        .filter(|c| (7..=40).contains(&c.len()))
         .collect();
     match found.len() {
         1 => Record::Commit(found.into_iter().collect()),
@@ -950,8 +955,22 @@ mod tests {
     #[test]
     fn the_first_commit_names_the_template_commit() {
         let subjects = |s: &[&str]| s.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        assert!(matches!(record(&subjects(&["Scaffold from kaeawc/rust-build@d578df60b492"])), Record::Commit(c) if c == "d578df60b492"));
-        for unknown in [&["First"][..], &["Scaffold from x@nothex"], &["Scaffold from a@1234567", "Scaffold from a@7654321"]] {
+        for named in [
+            "Scaffold from kaeawc/rust-build@d578df60b492",
+            "Scaffold from kaeawc/rust-build@d578df60b492 ",
+            "Scaffold from tinkworks/rust-build@d578df60b492, with mek's pull-request pipeline; Rust 1.99",
+            "Scaffold from tinkworks/rust-build@d578df60b492 with mek@1234567",
+        ] {
+            assert!(matches!(record(&subjects(&[named])), Record::Commit(c) if c == "d578df60b492"), "{named}");
+        }
+        for unknown in [
+            &["First"][..],
+            &["Scaffold from x@nothex"],
+            &["Scaffold from a@1234567x"],
+            &["Scaffold from a@12345678901234567890123456789012345678901"],
+            &["Scaffold from a@1234567", "Scaffold from a@7654321"],
+            &["Scaffold from a@1234567, with b", "Scaffold from a@7654321 with c"],
+        ] {
             assert!(matches!(record(&subjects(unknown)), Record::Unknown(_)), "{unknown:?}");
         }
     }
