@@ -127,7 +127,7 @@ enum Kind {
     Write,
 }
 
-/// GitHub asks for at least this long between two requests that change something, "to avoid secondary rate limits".
+/// GitHub asks for at least this long between two requests that change something, to help avoid its secondary rate limits.
 const WRITE_GAP: Duration = Duration::from_secs(1);
 
 /// Whether this process has sent a write. One flag for the whole run, not one per repository, so the pause between two

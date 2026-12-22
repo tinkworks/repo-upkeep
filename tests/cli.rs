@@ -271,6 +271,7 @@ exit 0
         assert!(w.contains("--method POST repos/o/r/labels -f name=new-one -f color=111111 -f description=New"), "{w}");
         assert_eq!(w.lines().count(), 1, "only the missing label is written: {w}");
         assert_eq!(f.timeline(), "read, read, POST new-one, read, read", "one write is not paused");
+        assert!(!out(&o).contains("one second apart"), "one write has no pause to announce: {}", out(&o));
         assert!(out(&o).contains("GitHub now has 3 labels"), "{}", out(&o));
     }
 
@@ -363,7 +364,7 @@ exit 0
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         assert_eq!(f.timeline(), "read, read, PATCH a, wait 1000 ms, POST b, wait 1000 ms, POST c, read, read");
-        assert!(out(&o).contains("writing 3 labels one second apart, as GitHub asks: about 2 s\n"), "{}", out(&o));
+        assert!(out(&o).contains("writing 3 labels one second apart, as GitHub asks: about 2 s of pauses\n"), "{}", out(&o));
     }
 
     /// The calls whose arguments contain `text`.
