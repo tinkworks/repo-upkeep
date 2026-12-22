@@ -2,9 +2,10 @@
 //! the template's current form.
 //!
 //! What a tool shares with the template, and how each file is compared, follows rust-build's own scripts:
-//! `scaffold.py` (`KEEP`, the `files/` it fills in, the pinned tools) and `releases.py` (`FILES`, `GONE`, and `check`,
-//! which ignores action pins). Each file is matched against every version the template has had, so a file that is an
-//! older version of the template's is told apart from one this repository changed.
+//! `scaffold.py` (`KEEP`, the `files/` it fills in, the pinned tools) and `releases.py` (`FILES`, `GONE`, `PIN`). Each
+//! file is matched against every version the template has had, so a file that is an older version of the template's is
+//! told apart from one this repository changed. A placeholder matches only what `scaffold.py` fills it with, and the
+//! tool versions, Rust version and checksum it was filled with are compared with the template's.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -14,7 +15,7 @@ use std::path::{Path, PathBuf};
 use clap::{Args as ClapArgs, Subcommand};
 
 use crate::Exit;
-use crate::git::{self, Template, Version};
+use crate::git::{self, File, Template, Version};
 use crate::labels::show;
 
 /// The template every tool is scaffolded from.
@@ -49,6 +50,8 @@ const GONE: [&str; 2] = ["scripts/bump-scope.py", "scripts/ci-result.sh"];
 /// The pins, compared by tool and version, not as text: a tool pins only the tools it runs.
 const TOOLS_TXT: &str = "ci/tools.txt";
 const TOOLS_SHA256: &str = "ci/tools.sha256";
+/// Where `scaffold.py` reads `{{msrv}}`: `workspace.package.rust-version`.
+const MANIFEST: &str = "Cargo.toml";
 /// What `scaffold.py` names the first commit: `Scaffold from owner/name@<commit>`.
 const RECORD: &str = "Scaffold from ";
 
@@ -79,7 +82,7 @@ pub(crate) fn run(command: &Command) -> Exit {
 enum Shape {
     /// Kept: every `strip:` marked line and block removed, then these exact edits.
     Kept(&'static [(&'static str, &'static str)]),
-    /// Filled in: each `{{name}}` (not `${{`) stands for any text on its line.
+    /// Filled in: each `{{kind}}` (not `${{`) stands for what `scaffold.py` fills it with (`fits`).
     Filled,
 }
 
@@ -92,29 +95,56 @@ struct Tracked {
     shape: Shape,
 }
 
-/// What a file of the tool must be: per line, the literal text between placeholders.
+/// A piece of a line of a file: literal text, or a placeholder by its name (`tool:typos`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Part {
+    Text(String),
+    Slot(String),
+}
+
+/// What a file of the tool must be, line by line.
 #[derive(Debug, PartialEq, Eq)]
-struct Form(Vec<Vec<String>>);
+struct Form(Vec<Vec<Part>>);
+
+/// Each placeholder of a file with what it was filled in with, in order.
+type Values = Vec<(String, String)>;
+
+/// Line endings are the checkout's (`core.autocrlf`), not the file's: CRLF reads as LF.
+fn lf(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).replace("\r\n", "\n")
+}
 
 impl Form {
     fn new(bytes: &[u8], shape: Shape) -> Self {
-        let text = String::from_utf8_lossy(bytes);
+        let text = lf(bytes);
         match shape {
             Shape::Kept(edits) => {
                 let mut text = strip_markers(&text);
                 for (old, new) in edits {
                     text = text.replace(old, new);
                 }
-                Self(text.split('\n').map(|l| vec![l.to_string()]).collect())
+                Self(text.split('\n').map(|l| vec![Part::Text(l.to_string())]).collect())
             }
             Shape::Filled => Self(text.split('\n').map(placeholders).collect()),
         }
     }
 
-    fn matches(&self, have: &[u8]) -> bool {
-        let Ok(have) = std::str::from_utf8(have) else { return false };
+    /// What each placeholder holds, if `have` is this form.
+    fn values(&self, have: &[u8]) -> Option<Values> {
+        let have = std::str::from_utf8(have).ok()?.replace("\r\n", "\n");
         let lines: Vec<&str> = have.split('\n').collect();
-        lines.len() == self.0.len() && self.0.iter().zip(lines).all(|(parts, line)| line_matches(parts, line))
+        if lines.len() != self.0.len() {
+            return None;
+        }
+        let mut out = Vec::new();
+        for (parts, line) in self.0.iter().zip(lines) {
+            out.extend(line_values(parts, line)?.into_iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        }
+        Some(out)
+    }
+
+    fn matches(&self, have: &[u8]) -> bool {
+        self.values(have).is_some()
     }
 }
 
@@ -164,7 +194,7 @@ fn marker(line: &str) -> Option<Marker> {
 }
 
 /// A line of a filled-in file split at its `{{name}}` placeholders, as `scaffold.py` finds them.
-fn placeholders(line: &str) -> Vec<String> {
+fn placeholders(line: &str) -> Vec<Part> {
     let mut parts = Vec::new();
     let (mut literal, mut from) = (0, 0);
     while let Some(offset) = line[from..].find("{{") {
@@ -174,31 +204,61 @@ fn placeholders(line: &str) -> Vec<String> {
             !line[..at].ends_with('$') && !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_:./-".contains(c))
         });
         if let Some(end) = end {
-            parts.push(line[literal..at].to_string());
+            parts.push(Part::Text(line[literal..at].to_string()));
+            parts.push(Part::Slot(line[at + 2..end].to_string()));
             literal = end + 2;
             from = end + 2;
         } else {
             from = at + 2;
         }
     }
-    parts.push(line[literal..].to_string());
+    parts.push(Part::Text(line[literal..].to_string()));
     parts
 }
 
-/// Whether `line` is the literal `parts` with any text between them.
-fn line_matches(parts: &[String], line: &str) -> bool {
-    let [first, middle @ .., last] = parts else { return parts.first().is_some_and(|p| p == line) };
-    if line.len() < first.len() + last.len() || !line.starts_with(first.as_str()) || !line.ends_with(last.as_str()) {
-        return false;
+/// The value of each placeholder, if `line` is `parts` with each placeholder filled in as its kind allows.
+fn line_values<'a>(parts: &'a [Part], line: &'a str) -> Option<Vec<(&'a str, &'a str)>> {
+    match parts.split_first() {
+        None => line.is_empty().then(Vec::new),
+        Some((Part::Text(text), rest)) => line_values(rest, line.strip_prefix(text.as_str())?),
+        Some((Part::Slot(name), rest)) => (0..=line.len()).filter(|&end| line.is_char_boundary(end)).find_map(|end| {
+            let value = &line[..end];
+            let mut found = if fits(name, value) { line_values(rest, &line[end..])? } else { return None };
+            found.insert(0, (name.as_str(), value));
+            Some(found)
+        }),
     }
-    let mut rest = &line[first.len()..line.len() - last.len()];
-    for part in middle {
-        match rest.find(part.as_str()) {
-            Some(at) => rest = &rest[at + part.len()..],
-            None => return false,
-        }
+}
+
+/// Whether `value` is what `scaffold.py` can fill the placeholder `name` with. An unknown kind fits nothing.
+fn fits(name: &str, value: &str) -> bool {
+    let named = |of: &str| value.strip_prefix(of).and_then(|v| v.strip_prefix('@'));
+    match name.split_once(':') {
+        // `releases.py`'s `PIN`, but the `v` may be left out: `scaffold.py` says ci-setup's comment has none.
+        Some(("action", of)) if !of.is_empty() => named(of).and_then(|v| v.split_once(" # ")).is_some_and(|(sha, tag)| {
+            hex(sha, 40)
+                && tag.strip_prefix('v').unwrap_or(tag).bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && tag.ends_with(|c: char| c.is_ascii_digit())
+        }),
+        Some(("tool", of)) if !of.is_empty() => named(of).is_some_and(version),
+        Some(("version", of)) if !of.is_empty() => version(value),
+        Some(_) => false,
+        None => match name {
+            "repo" | "bin" | "about" => true,
+            "msrv" => version(value),
+            "actionlint-sha256" => hex(value, 64),
+            _ => false,
+        },
     }
-    true
+}
+
+/// A version as `scaffold.py` reads one from `ci/tools.txt`: a digit, then letters, digits, `_` and `.`.
+fn version(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_digit()) && value.chars().all(|c| c.is_ascii_alphanumeric() || "_.".contains(c))
+}
+
+fn hex(value: &str, len: usize) -> bool {
+    value.len() == len && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The first pin of each tool in a `ci/tools.txt`: `name version [crate]`, `#` starts a comment line.
@@ -322,26 +382,123 @@ fn compare(path: &str, have: Option<&[u8]>, v: &Versions) -> Option<Finding> {
     }
 }
 
-/// The pins of `ci/tools.txt` and `ci/tools.sha256` against the template's.
+/// `what` at version `have` in `path`, against the template's `want`: `None` when they are the same.
+fn pinned_at(path: &str, what: &str, have: &str, want: &str) -> Option<Finding> {
+    let older = matches!((version_key(have), version_key(want)), (Some(h), Some(w)) if h < w);
+    (have != want).then(|| Finding {
+        state: if older { State::Older } else { State::Differs },
+        path: path.to_string(),
+        detail: format!("{} {}; the template pins {}", show(what), show(have), show(want)),
+    })
+}
+
+/// The pins of `ci/tools.txt` and `ci/tools.sha256` against the template's. No pin, or a pin without the sums of its
+/// archives, is a finding: `releases.py pinned` copies none without them.
 fn compare_pins(have_txt: &str, have_sums: &str, want_txt: &str, want_sums: &str) -> Vec<Finding> {
     let want = pins(want_txt);
+    let have = pins(have_txt);
     let mut out = Vec::new();
-    for (name, have) in pins(have_txt) {
-        let finding = |state, detail| Finding { state, path: TOOLS_TXT.to_string(), detail };
-        let Some((_, want)) = want.iter().find(|(n, _)| *n == name) else {
-            out.push(finding(State::Differs, format!("{} {}; the template pins no {}", show(&name), show(&have), show(&name))));
-            continue;
-        };
-        if have != *want {
-            let older = matches!((version_key(&have), version_key(want)), (Some(h), Some(w)) if h < w);
-            let state = if older { State::Older } else { State::Differs };
-            out.push(finding(state, format!("{} {}; the template pins {want}", show(&name), show(&have))));
-        } else if sums(have_sums, &name, &have) != sums(want_sums, &name, want) {
-            out.push(Finding {
+    if have.is_empty() {
+        out.push(Finding { state: State::Differs, path: TOOLS_TXT.to_string(), detail: "pins no tool".to_string() });
+    }
+    for (name, have) in have {
+        let sums_here = sums(have_sums, &name, &have);
+        let sums_found = |detail: String| Finding { state: State::Differs, path: TOOLS_SHA256.to_string(), detail };
+        match want.iter().find(|(n, _)| *n == name) {
+            None => out.push(Finding {
                 state: State::Differs,
-                path: TOOLS_SHA256.to_string(),
-                detail: format!("the sums for {} {have} are not the template's", show(&name)),
-            });
+                path: TOOLS_TXT.to_string(),
+                detail: format!("{} {}; the template pins no {}", show(&name), show(&have), show(&name)),
+            }),
+            Some((_, want)) => match pinned_at(TOOLS_TXT, &name, &have, want) {
+                Some(finding) => out.push(finding),
+                None if !sums_here.is_empty() && sums_here != sums(want_sums, &name, want) => {
+                    out.push(sums_found(format!("the sums for {} {have} are not the template's", show(&name))));
+                }
+                None => {}
+            },
+        }
+        if sums_here.is_empty() {
+            out.push(sums_found(format!("no sums for {} {}", show(&name), show(&have))));
+        }
+    }
+    out
+}
+
+/// What the template pins now, which a tool's filled-in files are compared with.
+struct Pinned {
+    tools: Vec<(String, String)>,
+    sums: String,
+    msrv: Option<String>,
+}
+
+/// `workspace.package.rust-version` of a `Cargo.toml`, where `scaffold.py` reads `{{msrv}}`.
+fn msrv(manifest: &str) -> Option<String> {
+    let mut section = "";
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[workspace.package]"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "rust-version"
+        {
+            return Some(value.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+/// The versions and the checksum a file was filled in with, against what the template pins now. Adds a note for each
+/// value it cannot compare.
+fn compare_values(path: &str, values: &Values, p: &Pinned, notes: &mut BTreeSet<String>) -> Vec<Finding> {
+    let pin = |name: &str| p.tools.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+    let mut out: Vec<Finding> = Vec::new();
+    for (name, value) in values {
+        let (kind, of) = name.split_once(':').unwrap_or((name, ""));
+        let have = match kind {
+            "tool" => value.strip_prefix(of).and_then(|v| v.strip_prefix('@')).unwrap_or(value),
+            _ => value,
+        };
+        let found = match kind {
+            "tool" | "version" => {
+                if let Some(want) = pin(of) {
+                    pinned_at(path, of, have, want)
+                } else {
+                    notes.insert(format!("{}: {} {} not compared: the template pins no {}", show(path), show(of), show(have), show(of)));
+                    None
+                }
+            }
+            "msrv" => {
+                if let Some(want) = &p.msrv {
+                    pinned_at(path, "msrv", have, want)
+                } else {
+                    notes.insert(format!("{}: msrv not compared: the template's {MANIFEST} has no rust-version", show(path)));
+                    None
+                }
+            }
+            "actionlint-sha256" => {
+                let used = values.iter().find(|(n, _)| n == "version:actionlint").map(|(_, v)| v.as_str()).or(pin("actionlint"));
+                let file = format!("actionlint_{}_linux_amd64.tar.gz", used.unwrap_or("?"));
+                let want = p.sums.lines().find_map(|l| l.split_once(char::is_whitespace).filter(|(_, f)| f.trim() == file).map(|(s, _)| s));
+                match want {
+                    Some(want) if want == value => None,
+                    Some(_) => Some(Finding {
+                        state: State::Differs,
+                        path: path.to_string(),
+                        detail: format!("actionlint-sha256 is not the template's sum of {}", show(&file)),
+                    }),
+                    None => {
+                        notes.insert(format!("{}: actionlint-sha256 not compared: the template has no sum of {}", show(path), show(&file)));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(f) = found
+            && !out.contains(&f)
+        {
+            out.push(f);
         }
     }
     out
@@ -380,6 +537,21 @@ fn read_here(root: &Path, path: &str) -> Result<Option<Vec<u8>>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("cannot read {path}: {e}")),
     }
+}
+
+/// Whether a file of the repository can be run. Only Unix keeps the bit in the working tree.
+#[cfg(unix)]
+fn executable_here(root: &Path, path: &str) -> Result<Option<bool>, String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    match fs::metadata(root.join(path)) {
+        Ok(meta) => Ok(Some(meta.permissions().mode() & 0o111 != 0)),
+        Err(e) => Err(format!("cannot read {path}: {e}")),
+    }
+}
+
+#[cfg(not(unix))]
+fn executable_here(_: &Path, _: &str) -> Result<Option<bool>, String> {
+    Ok(None)
 }
 
 fn status(args: &StatusArgs) -> Exit {
@@ -451,11 +623,11 @@ fn report(findings: &[Finding], head: &str) -> Exit {
 
 /// Which files are compared: the kept ones, the filled-in ones the template has now, and the release files if this
 /// repository releases (it has any of them).
-fn tracked(files_now: &[(String, String)], releases: bool) -> Vec<Tracked> {
+fn tracked(files_now: &[File], releases: bool) -> Vec<Tracked> {
     let mut out: Vec<Tracked> =
         KEEP.iter().map(|p| Tracked { from: (*p).to_string(), to: (*p).to_string(), shape: Shape::Kept(&[]) }).collect();
     out.push(Tracked { from: PINNED_BINARY.0.to_string(), to: PINNED_BINARY.1.to_string(), shape: Shape::Kept(PINNED_BINARY_EDITS) });
-    for (path, _) in files_now {
+    for File { path, .. } in files_now {
         let Some(rel) = path.strip_prefix(FILES) else { continue };
         let rel = rel.strip_suffix(".in").unwrap_or(rel);
         if STARTING_POINTS.iter().any(|s| if s.ends_with('/') { rel.starts_with(s) } else { rel == *s }) {
@@ -475,7 +647,7 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
     wanted.extend([PINNED_BINARY.0, FILES, TOOLS_TXT, TOOLS_SHA256]);
     wanted.extend(RELEASE.iter().map(|(from, _)| *from));
     let now = template.files(head, &wanted).map_err(cannot)?;
-    if !now.iter().any(|(p, _)| p.starts_with(FILES)) {
+    if !now.iter().any(|f| f.path.starts_with(FILES)) {
         return Err((Exit::BadInput, "the template has no new-tool skill files; is it the template?".to_string()));
     }
     let then = match base {
@@ -483,8 +655,9 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
         None => Vec::new(),
     };
     let history = template.history(head, &wanted).map_err(cannot)?;
+    let manifest = template.files(head, &[MANIFEST]).map_err(cannot)?;
     let oids: BTreeSet<String> =
-        now.iter().chain(&then).map(|(_, o)| o.clone()).chain(history.iter().map(|(_, v)| v.oid.clone())).collect();
+        now.iter().chain(&then).chain(&manifest).map(|f| f.oid.clone()).chain(history.iter().map(|(_, v)| v.oid.clone())).collect();
     let blobs: HashMap<String, Vec<u8>> = template.read(&oids).map_err(cannot)?.into_iter().collect();
     let blob = |oid: &str| blobs.get(oid).ok_or_else(|| (Exit::CannotRead, format!("the template's object {oid} was not fetched")));
     let here = |path: &str| read_here(root, path).map_err(|e| (Exit::BadInput, e));
@@ -493,12 +666,20 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
     if !releases {
         println!("note: no release files here, so RELEASING.md and the release workflows are not compared");
     }
+    let text = |files: &[File], path: &str| -> Result<String, (Exit, String)> {
+        match files.iter().find(|f| f.path == path) {
+            Some(f) => Ok(String::from_utf8_lossy(blob(&f.oid)?).into_owned()),
+            None => Ok(String::new()),
+        }
+    };
+    let pinned = Pinned { tools: pins(&text(&now, TOOLS_TXT)?), sums: text(&now, TOOLS_SHA256)?, msrv: msrv(&text(&manifest, MANIFEST)?) };
     let mut findings = Vec::new();
+    let mut notes = BTreeSet::new();
     for t in tracked(&now, releases) {
-        let Some((_, now_oid)) = now.iter().find(|(p, _)| *p == t.from) else { continue };
-        let now_form = Form::new(blob(now_oid)?, t.shape);
-        let then_form = match then.iter().find(|(p, _)| *p == t.from) {
-            Some((_, oid)) => Some(Form::new(blob(oid)?, t.shape)),
+        let Some(now_file) = now.iter().find(|f| f.path == t.from) else { continue };
+        let now_form = Form::new(blob(&now_file.oid)?, t.shape);
+        let then_form = match then.iter().find(|f| f.path == t.from) {
+            Some(f) => Some(Form::new(blob(&f.oid)?, t.shape)),
             None => None,
         };
         let mut past = Vec::new();
@@ -517,23 +698,30 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
             },
             base: base.unwrap_or_default(),
         };
-        findings.extend(compare(&t.to, here(&t.to)?.as_deref(), &versions));
-    }
-    let text = |path: &str| -> Result<String, (Exit, String)> {
-        match now.iter().find(|(p, _)| p == path) {
-            Some((_, oid)) => Ok(String::from_utf8_lossy(blob(oid)?).into_owned()),
-            None => Ok(String::new()),
+        let have = here(&t.to)?;
+        if let Some(found) = compare(&t.to, have.as_deref(), &versions) {
+            findings.push(found);
+            continue;
         }
-    };
+        // As the template has it now: what it was filled in with, and whether it can be run.
+        if let Some(values) = have.as_deref().and_then(|have| now_form.values(have)) {
+            findings.extend(compare_values(&t.to, &values, &pinned, &mut notes));
+        }
+        let can_run = executable_here(root, &t.to).map_err(|e| (Exit::BadInput, e))?;
+        if let Some(can_run) = can_run
+            && can_run != now_file.executable
+        {
+            let detail = if now_file.executable { "executable in the template, not here" } else { "executable here, not in the template" };
+            findings.push(Finding { state: State::Differs, path: t.to.clone(), detail: detail.to_string() });
+        }
+    }
+    for note in notes {
+        println!("note: {note}");
+    }
     match here(TOOLS_TXT)? {
         Some(have) => {
             let have_sums = here(TOOLS_SHA256)?.unwrap_or_default();
-            findings.extend(compare_pins(
-                &String::from_utf8_lossy(&have),
-                &String::from_utf8_lossy(&have_sums),
-                &text(TOOLS_TXT)?,
-                &text(TOOLS_SHA256)?,
-            ));
+            findings.extend(compare_pins(&lf(&have), &lf(&have_sums), &text(&now, TOOLS_TXT)?, &text(&now, TOOLS_SHA256)?));
         }
         None => findings.push(Finding { state: State::Missing, path: TOOLS_TXT.to_string(), detail: "the template has it".to_string() }),
     }
@@ -579,23 +767,71 @@ mod tests {
         assert!(!kept("a {{b}}\n").matches(b"a b\n"));
     }
 
+    const PIN: &str = "@0123456789abcdef0123456789abcdef01234567";
+
     #[test]
-    fn a_placeholder_stands_for_any_text_on_its_line() {
-        let form = filled("uses: {{action:actions/checkout}}\nname = \"{{bin}}\" # {{about}}.\nrun: ${{ github.sha }}\n");
-        assert!(form.matches(b"uses: actions/checkout@0123 # v4\nname = \"tool\" # Answers.\nrun: ${{ github.sha }}\n"));
-        assert!(!form.matches(b"uses: actions/checkout@0123 # v4\nname = \"tool\" # Answers\nrun: ${{ github.sha }}\n"));
-        assert!(!form.matches(b"uses: x\nname = \"tool\" # Answers.\nrun: ${{ other }}\n"));
-        assert!(!form.matches(b"uses: x\nname = \"tool\" # Answers.\n"), "a line fewer");
-        assert!(filled("{{a}}{{b}}").matches(b""));
-        assert!(!filled("xy{{x}}yx").matches(b"xyx"), "the two ends cannot overlap");
+    fn free_text_placeholders_stand_for_any_text_on_their_line() {
+        let form = filled("name = \"{{bin}}\" # {{about}}.\nrun: ${{ github.sha }}\n");
+        assert!(form.matches(b"name = \"tool\" # Answers.\nrun: ${{ github.sha }}\n"));
+        assert!(!form.matches(b"name = \"tool\" # Answers\nrun: ${{ github.sha }}\n"));
+        assert!(!form.matches(b"name = \"tool\" # Answers.\nrun: ${{ other }}\n"));
+        assert!(!form.matches(b"name = \"tool\" # Answers.\n"), "a line fewer");
+        assert!(filled("{{bin}}{{about}}").matches(b""));
+        assert!(!filled("xy{{bin}}yx").matches(b"xyx"), "the two ends cannot overlap");
         assert!(!filled("a").matches(&[0xff]), "not UTF-8");
     }
 
     #[test]
+    fn each_kind_of_placeholder_matches_only_what_scaffold_fills_it_with() {
+        let fit = |name: &str, value: &str| fits(name, value);
+        let checkout = "action:actions/checkout";
+        assert!(fit(checkout, &format!("actions/checkout{PIN} # v4.2.1")));
+        assert!(fit("action:tinkworks/ci-setup", &format!("tinkworks/ci-setup{PIN} # 0.3.11")), "ci-setup's has no v");
+        for wrong in ["actions/checkout@main", "someone-else/checkout@v1", "./evil", "actions/checkout@0123abcd # v4"] {
+            assert!(!fit(checkout, wrong), "{wrong}");
+        }
+        assert!(!fit(checkout, &format!("actions/checkout{PIN} # main")));
+        assert!(!fit(checkout, &format!("actions/checkout{} # v4", PIN.to_uppercase())), "scaffold's pins are lowercase");
+        assert!(!fit(checkout, &format!("other/checkout{PIN} # v4")));
+        assert!(fit("tool:cargo-nextest", "cargo-nextest@0.9.152"));
+        assert!(!fit("tool:cargo-nextest", "cargo-nextest"));
+        assert!(!fit("tool:cargo-nextest", "cargo-deny@0.9.152"));
+        assert!(!fit("tool:cargo-nextest", "cargo-nextest@latest"));
+        assert!(fit("version:actionlint", "1.7.12") && !fit("version:actionlint", "v1.7.12") && !fit("version:actionlint", ""));
+        assert!(fit("msrv", "1.100") && !fit("msrv", "stable") && !fit("msrv", "1.100\" # x"));
+        assert!(fit("actionlint-sha256", &"0".repeat(64)) && !fit("actionlint-sha256", &"0".repeat(63)));
+        assert!(!fit("actionlint-sha256", &"g".repeat(64)));
+        for free in ["repo", "bin", "about"] {
+            assert!(fit(free, "any text") && fit(free, ""), "{free}");
+        }
+        for unknown in ["new-kind", "action:", "tool:", "version:", "other:x", "Bin"] {
+            assert!(!fit(unknown, "x") && !fit(unknown, ""), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_line_gives_the_value_of_each_placeholder() {
+        let form = filled("tool: {{tool:a}},{{tool:b}}\nurl: v{{version:actionlint}}/actionlint_{{version:actionlint}}_x\n");
+        let values = form.values(b"tool: a@1.0,b@2.0\nurl: v1.7/actionlint_1.7_x\n").expect("matches");
+        let pairs: Vec<(&str, &str)> = values.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        assert_eq!(pairs, vec![("tool:a", "a@1.0"), ("tool:b", "b@2.0"), ("version:actionlint", "1.7"), ("version:actionlint", "1.7")]);
+        assert!(form.values(b"tool: b@2.0,a@1.0\nurl: v1.7/actionlint_1.7_x\n").is_none());
+    }
+
+    #[test]
+    fn line_endings_are_the_checkouts() {
+        let form = filled("a {{bin}}\nb\n");
+        assert!(form.matches(b"a x\r\nb\r\n"));
+        assert!(kept("a\nb\n").matches(b"a\r\nb\r\n"));
+        assert!(!kept("a\nb\n").matches(b"a\rb\n"), "a lone CR is text");
+    }
+
+    #[test]
     fn placeholders_are_the_ones_scaffold_fills() {
-        assert_eq!(placeholders("a {{tool:x}} b"), vec!["a ", " b"]);
-        assert_eq!(placeholders("${{ x }} {{ y }}"), vec!["${{ x }} {{ y }}"]);
-        assert_eq!(placeholders("{{open"), vec!["{{open"]);
+        let text = |t: &str| Part::Text(t.to_string());
+        assert_eq!(placeholders("a {{tool:x}} b"), vec![text("a "), Part::Slot("tool:x".to_string()), text(" b")]);
+        assert_eq!(placeholders("${{ x }} {{ y }}"), vec![text("${{ x }} {{ y }}")]);
+        assert_eq!(placeholders("{{open"), vec![text("{{open")]);
     }
 
     fn versions<'a>(now: &'a Form, history: &[(&'a str, &'a Form)], then: Then<'a>) -> Versions<'a> {
@@ -637,13 +873,78 @@ mod tests {
             lines,
             vec![
                 (State::Older, "ci/tools.txt", "lock-rules 0.2.0; the template pins 0.5.1"),
+                (State::Differs, "ci/tools.sha256", "no sums for lock-rules 0.2.0"),
                 (State::Differs, "ci/tools.sha256", "the sums for repo-rules 0.5.1 are not the template's"),
                 (State::Differs, "ci/tools.txt", "zz 1.1.0; the template pins 1.0.0"),
+                (State::Differs, "ci/tools.sha256", "no sums for zz 1.1.0"),
                 (State::Differs, "ci/tools.txt", "other 1.0.0; the template pins no other"),
+                (State::Differs, "ci/tools.sha256", "no sums for other 1.0.0"),
             ]
         );
-        assert_eq!(compare_pins(want, &want_sums, want, &want_sums), vec![]);
+        let in_step = "lock-rules 0.5.1 -\nrepo-rules 0.5.1 -\n";
+        assert_eq!(compare_pins(in_step, &want_sums, want, &want_sums), vec![]);
+        let none = |have: &str, have_sums: &str, want: &str, want_sums: &str| -> Vec<String> {
+            compare_pins(have, have_sums, want, want_sums).into_iter().map(|f| format!("{} {}", f.path, f.detail)).collect()
+        };
+        assert_eq!(none("", "", want, &want_sums), vec!["ci/tools.txt pins no tool"]);
+        assert_eq!(none("# only a comment\n", "", want, &want_sums), vec!["ci/tools.txt pins no tool"]);
+        assert_eq!(none("zz 1.0.0 -\n", "", want, &want_sums), vec!["ci/tools.sha256 no sums for zz 1.0.0"], "none on either side");
+        assert_eq!(
+            none("lock-rules 0.2.0 -\n", "", want, &want_sums),
+            vec!["ci/tools.txt lock-rules 0.2.0; the template pins 0.5.1", "ci/tools.sha256 no sums for lock-rules 0.2.0"]
+        );
         assert!(compare_pins("v 0.10.0\n", "", "v 0.9.0\n", "").iter().all(|f| f.state == State::Differs), "numbers, not text");
+    }
+
+    #[test]
+    fn filled_in_versions_and_the_checksum_are_the_templates() {
+        let sum = "1".repeat(64);
+        let p = Pinned {
+            tools: vec![("cargo-nextest".into(), "0.9.152".into()), ("actionlint".into(), "1.7.12".into())],
+            sums: format!("{sum}  actionlint_1.7.12_linux_amd64.tar.gz\n"),
+            msrv: Some("1.100".into()),
+        };
+        let values = |v: &[(&str, &str)]| -> Values { v.iter().map(|(n, v)| ((*n).to_string(), (*v).to_string())).collect() };
+        let check = |v: &[(&str, &str)], p: &Pinned| {
+            let mut notes = BTreeSet::new();
+            let found: Vec<String> =
+                compare_values("f", &values(v), p, &mut notes).into_iter().map(|f| format!("{} {}", f.state.word(), f.detail)).collect();
+            (found, notes.into_iter().collect::<Vec<_>>())
+        };
+        let same = [("tool:cargo-nextest", "cargo-nextest@0.9.152"), ("version:actionlint", "1.7.12"), ("msrv", "1.100")];
+        assert_eq!(check(&[&same[..], &[("actionlint-sha256", &sum), ("bin", "x")]].concat(), &p), (vec![], vec![]));
+        assert_eq!(
+            check(&[("tool:cargo-nextest", "cargo-nextest@0.9.1"), ("msrv", "1.10"), ("version:actionlint", "1.8.0")], &p).0,
+            vec![
+                "older cargo-nextest 0.9.1; the template pins 0.9.152",
+                "older msrv 1.10; the template pins 1.100",
+                "differs actionlint 1.8.0; the template pins 1.7.12",
+            ]
+        );
+        let zeros = "0".repeat(64);
+        assert_eq!(
+            check(&[("version:actionlint", "1.7.12"), ("version:actionlint", "1.7.12"), ("actionlint-sha256", &zeros)], &p).0,
+            vec!["differs actionlint-sha256 is not the template's sum of actionlint_1.7.12_linux_amd64.tar.gz"],
+            "one line, not one per placeholder"
+        );
+        let (found, notes) = check(&[("version:actionlint", "1.7.11"), ("actionlint-sha256", &zeros), ("tool:typos", "typos@1.0")], &p);
+        assert_eq!(found, vec!["older actionlint 1.7.11; the template pins 1.7.12"]);
+        assert_eq!(
+            notes,
+            vec![
+                "f: actionlint-sha256 not compared: the template has no sum of actionlint_1.7.11_linux_amd64.tar.gz",
+                "f: typos 1.0 not compared: the template pins no typos",
+            ]
+        );
+        let (_, notes) = check(&[("msrv", "1.10")], &Pinned { msrv: None, ..p });
+        assert_eq!(notes, vec!["f: msrv not compared: the template's Cargo.toml has no rust-version"]);
+    }
+
+    #[test]
+    fn the_rust_version_is_the_workspaces() {
+        let manifest = "[package]\nrust-version = \"1.1\"\n[workspace.package]\nversion = \"0.1.0\"\nrust-version = \"1.100\"\n";
+        assert_eq!(msrv(manifest).as_deref(), Some("1.100"));
+        assert_eq!(msrv("[package]\nrust-version = \"1.1\"\n"), None);
     }
 
     #[test]
@@ -657,10 +958,10 @@ mod tests {
 
     #[test]
     fn starting_points_are_not_compared() {
-        let files: Vec<(String, String)> =
+        let files: Vec<File> =
             ["AGENTS.md.in", "Cargo.toml", "README.md", "src/main.rs", "tests/cli.rs", "deny.toml", ".github/workflows/ci.yml"]
                 .iter()
-                .map(|p| (format!("{FILES}{p}"), String::new()))
+                .map(|p| File { path: format!("{FILES}{p}"), oid: String::new(), executable: false })
                 .collect();
         let to: Vec<String> = tracked(&files, false).into_iter().filter(|t| t.shape == Shape::Filled).map(|t| t.to).collect();
         assert_eq!(to, vec!["deny.toml", ".github/workflows/ci.yml"]);

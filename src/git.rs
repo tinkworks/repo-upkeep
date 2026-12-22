@@ -108,6 +108,14 @@ pub(crate) struct Version {
     pub(crate) oid: String,
 }
 
+/// A file of the template at a commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct File {
+    pub(crate) path: String,
+    pub(crate) oid: String,
+    pub(crate) executable: bool,
+}
+
 /// The template, cloned without file contents into a scratch folder.
 pub(crate) struct Template {
     dir: PathBuf,
@@ -143,8 +151,8 @@ impl Template {
         run(cmd).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
     }
 
-    /// The files under `paths` at `commit`, each with its blob.
-    pub(crate) fn files(&self, commit: &str, paths: &[&str]) -> Result<Vec<(String, String)>, String> {
+    /// The files under `paths` at `commit`, each with its blob and mode.
+    pub(crate) fn files(&self, commit: &str, paths: &[&str]) -> Result<Vec<File>, String> {
         let mut cmd = self.git();
         cmd.args(["ls-tree", "-r", "-z", "--full-tree", commit, "--"]).args(paths);
         let text = run(cmd)?;
@@ -152,8 +160,8 @@ impl Template {
         for entry in text.split('\0').filter(|e| !e.is_empty()) {
             let (meta, path) = entry.split_once('\t').ok_or_else(|| format!("git ls-tree printed {}", show(entry)))?;
             let fields: Vec<&str> = meta.split(' ').collect();
-            if let ["100644" | "100755", "blob", oid] = fields[..] {
-                files.push((path.to_string(), oid.to_string()));
+            if let [mode @ ("100644" | "100755"), "blob", oid] = fields[..] {
+                files.push(File { path: path.to_string(), oid: oid.to_string(), executable: mode == "100755" });
             }
         }
         Ok(files)

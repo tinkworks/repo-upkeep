@@ -391,10 +391,18 @@ exit 0
 /// `template status` against a made-up template and tool, both git repositories in a scratch folder: no network.
 mod template {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
 
     const SUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ACTIONLINT_SUM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    const PIN: &str = "0123456789abcdef0123456789abcdef01234567";
+    /// The template's CI, with each kind of placeholder `scaffold.py` fills in.
+    const CI: &str = "- uses: {{action:actions/checkout}}\n\
+                      - uses: {{action:tinkworks/ci-setup}}\n  with:\n    tool: {{tool:cargo-nextest}}\n\
+                      - run: curl v{{version:actionlint}}/actionlint_{{version:actionlint}}_linux_amd64.tar.gz\n\
+                      - run: echo \"{{actionlint-sha256}}  actionlint.tar.gz\" | sha256sum --check\n";
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -412,7 +420,10 @@ mod template {
         for (path, text) in files {
             let path = dir.join(path.as_ref());
             fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
-            fs::write(path, text.as_ref()).expect("write");
+            fs::write(&path, text.as_ref()).expect("write");
+            if path.extension().is_some_and(|e| e == "sh") {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+            }
         }
         git(dir, &["add", "-A"]);
         git(dir, &["commit", "-qm", message]);
@@ -420,11 +431,28 @@ mod template {
     }
 
     fn tools(lock_rules: &str) -> String {
-        format!("# pins\nlock-rules {lock_rules} -\nrepo-rules 0.5.1 -\n")
+        format!("# pins\nlock-rules {lock_rules} -\nrepo-rules 0.5.1 -\ncargo-nextest 0.9.152\nactionlint 1.7.12 -\n")
     }
 
     fn sums(lock_rules: &str) -> String {
-        format!("{SUM}  lock-rules-x86_64-v{lock_rules}.tar.gz\n{SUM}  repo-rules-x86_64-v0.5.1.tar.gz\n")
+        format!(
+            "{SUM}  lock-rules-x86_64-v{lock_rules}.tar.gz\n{SUM}  repo-rules-x86_64-v0.5.1.tar.gz\n\
+             {ACTIONLINT_SUM}  actionlint_1.7.12_linux_amd64.tar.gz\n"
+        )
+    }
+
+    /// What `scaffold.py` fills each placeholder with, from the template's pins.
+    fn fill(text: &str) -> String {
+        [
+            ("{{action:actions/checkout}}", format!("actions/checkout@{PIN} # v4")),
+            ("{{action:tinkworks/ci-setup}}", format!("tinkworks/ci-setup@{PIN} # 0.3.11")),
+            ("{{tool:cargo-nextest}}", "cargo-nextest@0.9.152".into()),
+            ("{{version:actionlint}}", "1.7.12".into()),
+            ("{{actionlint-sha256}}", ACTIONLINT_SUM.into()),
+            ("{{msrv}}", "1.100".into()),
+        ]
+        .iter()
+        .fold(text.to_string(), |text, (from, to)| text.replace(from, to))
     }
 
     /// The template as it was when the tool was made, and as it is now.
@@ -434,9 +462,11 @@ mod template {
             ("CLAUDE.md", "See AGENTS.md.\n".into()),
             ("rust-toolchain.toml", "[toolchain]\n# desktop # strip:desktop\nchannel = \"1.100.1\"\n".into()),
             ("scripts/ci/pinned-binary.sh", "cd \"$(dirname \"$0\")/../..\"\n".into()),
+            ("Cargo.toml", "[workspace.package]\nrust-version = \"1.100\"\n".into()),
             (".claude/skills/new-tool/files/deny.toml", "allow = []\n".into()),
+            (".claude/skills/new-tool/files/clippy.toml", "msrv = \"{{msrv}}\"\n".into()),
             (".claude/skills/new-tool/files/README.md", "# {{bin}}\n".into()),
-            (".claude/skills/new-tool/files/.github/workflows/ci.yml", "- uses: {{action:actions/checkout}}\n".into()),
+            (".claude/skills/new-tool/files/.github/workflows/ci.yml", CI.into()),
             (".claude/skills/new-tool/release/RELEASING.md", "Release by hand.\n".into()),
             ("ci/tools.txt", tools("0.2.0")),
             ("ci/tools.sha256", sums("0.2.0")),
@@ -449,9 +479,7 @@ mod template {
         for (path, text) in &mut files {
             match *path {
                 ".claude/skills/new-tool/files/deny.toml" => *text = "allow = [\"MIT\"]\n".into(),
-                ".claude/skills/new-tool/files/.github/workflows/ci.yml" => {
-                    *text = "- uses: {{action:actions/checkout}}\n- run: cargo t\n".into();
-                }
+                ".claude/skills/new-tool/files/.github/workflows/ci.yml" => *text = format!("{CI}- run: cargo t\n"),
                 ".claude/skills/new-tool/release/RELEASING.md" => *text = "Release from green.\n".into(),
                 "ci/tools.txt" => *text = tools("0.5.1"),
                 "ci/tools.sha256" => *text = sums("0.5.1"),
@@ -472,9 +500,13 @@ mod template {
                 ".claude/skills/new-tool/files/README.md" => ("README.md", "# my-tool\n".into()),
                 ".claude/skills/new-tool/release/RELEASING.md" => ("RELEASING.md", text.clone()),
                 ".claude/skills/new-tool/release/release.yml" => (".github/workflows/release.yml", text.clone()),
-                "src/lib.rs" => continue,
+                "src/lib.rs" | "Cargo.toml" => continue,
+                // `releases.py pinned`: only the tools a tool runs, with their sums.
+                "ci/tools.txt" | "ci/tools.sha256" => {
+                    (*path, text.lines().filter(|l| !l.contains("nextest") && !l.contains("actionlint")).flat_map(|l| [l, "\n"]).collect())
+                }
                 _ => match path.strip_prefix(".claude/skills/new-tool/files/") {
-                    Some(rel) => (rel, text.replace("{{action:actions/checkout}}", "actions/checkout@0123abcd # v4")),
+                    Some(rel) => (rel, fill(text)),
                     None => (*path, text.clone()),
                 },
             };
@@ -669,5 +701,108 @@ mod template {
         let o = c.run_in(&c.tool, &["--template", other.to_str().expect("utf-8")]);
         assert_eq!(o.status.code(), Some(3), "{}{}", out(&o), err(&o));
         assert!(err(&o).contains("is it the template?"), "{}", err(&o));
+    }
+
+    /// A tool in step with the template, its files as `scaffold.py` filled them in.
+    fn in_step(name: &str) -> Case {
+        let c = Case::new(name);
+        commit(&c.tool, &scaffolded(&template_now()), "Take the template");
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        c
+    }
+
+    #[test]
+    fn a_placeholder_matches_only_what_scaffold_fills_it_with() {
+        let c = in_step("filled-in");
+        let ci = ".github/workflows/ci.yml";
+        let checkout = format!("actions/checkout@{PIN} # v4");
+        let ci_setup = format!("tinkworks/ci-setup@{PIN} # 0.3.11");
+        let changed = "both      .github/workflows/ci.yml: changed here";
+        // (file, text in it, what replaces the text or the whole file if the text is empty, a line of the output)
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (ci, &checkout, "actions/checkout@main", changed),
+            (ci, &checkout, "someone-else/checkout@v1", changed),
+            (ci, &ci_setup, "./evil", changed),
+            // Dependabot raises action pins in each tool: not a difference.
+            (ci, &checkout, &format!("actions/checkout@{} # v5.0.1", "f".repeat(40)), "no difference"),
+            (
+                ci,
+                ACTIONLINT_SUM,
+                &"0".repeat(64),
+                "differs   .github/workflows/ci.yml: actionlint-sha256 is not the template's sum of actionlint_1.7.12_linux_amd64.tar.gz",
+            ),
+            (
+                ci,
+                "cargo-nextest@0.9.152",
+                "cargo-nextest@0.9.1",
+                "older     .github/workflows/ci.yml: cargo-nextest 0.9.1; the template pins 0.9.152",
+            ),
+            (
+                ci,
+                "1.7.12",
+                "1.7.11",
+                "note: .github/workflows/ci.yml: actionlint-sha256 not compared: the template has no sum of actionlint_1.7.11",
+            ),
+            ("clippy.toml", "1.100", "1.10", "older     clippy.toml: msrv 1.10; the template pins 1.100"),
+            ("ci/tools.txt", "", "", "differs   ci/tools.txt: pins no tool"),
+            ("ci/tools.sha256", "", "", "differs   ci/tools.sha256: no sums for lock-rules 0.5.1"),
+        ];
+        for (path, from, to, want) in cases {
+            let file = c.tool.join(path);
+            let before = fs::read_to_string(&file).expect("read");
+            let after = if from.is_empty() { (*to).to_string() } else { before.replace(from, to) };
+            assert!(from.is_empty() || before.contains(from), "{path} has no {from}");
+            fs::write(&file, &after).expect("write");
+            let o = c.run();
+            fs::write(&file, &before).expect("restore");
+            let code = i32::from(*want != "no difference");
+            assert_eq!(o.status.code(), Some(code), "{path}: {from} -> {to}\n{}{}", out(&o), err(&o));
+            assert!(out(&o).lines().any(|l| l.starts_with(want)), "{path}: {from} -> {to}: want {want}\n{}", out(&o));
+        }
+    }
+
+    #[test]
+    fn a_script_that_cannot_run_differs() {
+        let c = in_step("mode");
+        let script = c.tool.join("scripts/pinned-binary.sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("differs   scripts/pinned-binary.sh: executable in the template, not here\n"), "{}", out(&o));
+        fs::set_permissions(c.tool.join("CLAUDE.md"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(out(&c.run()).contains("differs   CLAUDE.md: executable here, not in the template\n"));
+    }
+
+    #[test]
+    fn a_checkout_with_crlf_line_endings_is_no_difference() {
+        let c = in_step("crlf");
+        for path in [".github/workflows/ci.yml", "CLAUDE.md", "clippy.toml", "ci/tools.txt", "ci/tools.sha256", "scripts/pinned-binary.sh"]
+        {
+            let file = c.tool.join(path);
+            let text = fs::read_to_string(&file).expect("read");
+            fs::write(&file, text.replace('\n', "\r\n")).expect("write");
+        }
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+    }
+
+    #[test]
+    fn a_version_made_by_a_merge_is_the_templates() {
+        let c = Case::new("merge");
+        let deny = ".claude/skills/new-tool/files/deny.toml";
+        git(&c.template, &["checkout", "-q", "-b", "side"]);
+        commit(&c.template, &[(deny, "allow = [\"side\"]\n")], "side");
+        git(&c.template, &["checkout", "-q", "main"]);
+        commit(&c.template, &[(deny, "allow = [\"main\"]\n")], "main");
+        // A merge that writes a version neither side had: only its diff against the first parent shows it.
+        git(&c.template, &["merge", "-q", "-s", "ours", "--no-commit", "side"]);
+        let merge = commit(&c.template, &[(deny, "allow = [\"merged\"]\n")], "merge");
+        commit(&c.template, &[(deny, "allow = [\"last\"]\n")], "last");
+        commit(&c.tool, &[("deny.toml", "allow = [\"merged\"]\n")], "Take the merge");
+        let o = c.run();
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        let want = format!("behind    deny.toml: the template's version of {}; the template has changed it since", &merge[..12]);
+        assert!(out(&o).contains(&want), "want {want}\n{}", out(&o));
     }
 }
