@@ -44,6 +44,13 @@ asked anything. All pages of labels are read, and a failed read is an error, nev
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
 
+A label can appear or go between the read and the write (Dependabot creates `dependencies` when it opens its first pull
+request, and two runs can overlap). A create that GitHub refuses because the name is taken (a 422 whose one error is
+`already_exists` on `name`, as `gh label create --force` reads it) reads that label by name, which GitHub matches in
+any letter case, and changes it if it differs, keeping GitHub's name. A change that gets 404 creates the label with the
+file's name. Each repair is tried once for a label: if it fails too, the run stops, so two runs that undo each other
+cannot loop. A 422 for any other reason stops the run. The summary names the labels handled this way.
+
 A rate limit (a 429, or a 403 with `retry-after` or `x-ratelimit-remaining: 0`) on a read or a write is waited out and
 the same request is sent again, as [GitHub asks](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit):
 the wait is `retry-after` seconds, else until `x-ratelimit-reset` (one second more), else one minute, doubled on each

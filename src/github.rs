@@ -103,8 +103,22 @@ fn user_is_plain(user: &str, password_allowed: bool) -> bool {
     }
 }
 
+/// A request that failed: GitHub's status and body when an answer came, and what to print.
+#[derive(Debug)]
+pub(crate) struct Failure {
+    status: Option<u16>,
+    body: String,
+    message: String,
+}
+
+impl Failure {
+    fn plain(message: String) -> Self {
+        Self { status: None, body: String::new(), message }
+    }
+}
+
 /// Runs `gh api` and returns the body it printed. A rate-limited request is sent again after the wait GitHub asks for.
-fn gh(args: &[&str]) -> Result<String, String> {
+fn gh(args: &[&str]) -> Result<String, Failure> {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     #[expect(clippy::disallowed_methods, reason = "a rate limit names a time to wait, and no event marks its end")]
     let sleep = thread::sleep;
@@ -145,32 +159,36 @@ fn with_retries(
     mut run: impl FnMut() -> Result<Ran, String>,
     mut sleep: impl FnMut(Duration),
     now: impl Fn() -> u64,
-) -> Result<String, String> {
+) -> Result<String, Failure> {
     let mut tries = 1;
     loop {
-        let ran = run()?;
+        let ran = run().map_err(Failure::plain)?;
         let response = String::from_utf8(ran.stdout)
             .map_err(|_| "gh printed text that is not UTF-8".to_string())
             .and_then(|text| Response::parse(&text));
         if ran.ok {
-            return response.map(|r| r.body);
+            return response.map(|r| r.body).map_err(Failure::plain);
         }
         let said = String::from_utf8_lossy(&ran.stderr);
         let said = said.trim();
         let said = if said.is_empty() { "no message".to_string() } else { show(said) };
         let message = format!("gh {}: {said}", ran.exit);
-        let Some((status, wait)) = response.ok().and_then(|r| r.rate_limit_wait(now(), tries).map(|w| (r.status, w))) else {
-            return Err(message);
+        let Ok(response) = response else {
+            return Err(Failure::plain(message));
         };
+        let Some(wait) = response.rate_limit_wait(now(), tries) else {
+            return Err(Failure { status: Some(response.status), body: response.body, message });
+        };
+        let status = response.status;
         if wait > MAX_WAIT {
-            return Err(format!(
+            return Err(Failure::plain(format!(
                 "{message}; GitHub limits the rate and asks for a wait of {} s, longer than the {} s this waits; run again later",
                 wait.as_secs(),
                 MAX_WAIT.as_secs()
-            ));
+            )));
         }
         if tries == MAX_TRIES {
-            return Err(format!("{message}; GitHub still limits the rate after {MAX_TRIES} tries; run again later"));
+            return Err(Failure::plain(format!("{message}; GitHub still limits the rate after {MAX_TRIES} tries; run again later")));
         }
         tries += 1;
         eprintln!("repo-upkeep: GitHub limits the rate (HTTP {status}); waiting {} s, then try {tries} of {MAX_TRIES}", wait.as_secs());
@@ -247,7 +265,7 @@ pub(crate) fn read_labels(repo: &Repo) -> Result<Vec<Label>, String> {
     let mut labels: Vec<Label> = Vec::new();
     for page in 1..=MAX_PAGES {
         let endpoint = format!("repos/{}/labels?per_page={PAGE}&page={page}", repo.as_str());
-        let text = gh(&[&endpoint, "--jq", ".[] | [.name, .color, (.description // \"\")] | @tsv"])?;
+        let text = gh(&[&endpoint, "--jq", ".[] | [.name, .color, (.description // \"\")] | @tsv"]).map_err(|f| f.message)?;
         let rows = parse_rows(&text).map_err(|e| format!("page {page}: {e}"))?;
         if rows.is_empty() {
             return Ok(labels);
@@ -313,12 +331,55 @@ fn path_segment(name: &str) -> String {
     out
 }
 
-pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), String> {
+/// The label GitHub has under `name`, in any letter case, as GitHub writes the name. `None` if it has none (404).
+pub(crate) fn read_label(repo: &Repo, name: &str) -> Result<Option<Label>, String> {
+    let endpoint = format!("repos/{}/labels/{}", repo.as_str(), path_segment(name));
+    match gh(&[&endpoint, "--jq", "[.name, .color, (.description // \"\")] | @tsv"]) {
+        Ok(text) => match parse_rows(&text)?[..] {
+            [ref label] => Ok(Some(label.clone())),
+            _ => Err(format!("reading the label {} gave not one row: {}", show(name), show(&text))),
+        },
+        Err(f) if f.status == Some(404) => Ok(None),
+        Err(f) => Err(f.message),
+    }
+}
+
+/// A write that GitHub refused.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    /// A create: a label of that name exists (names ignore letter case).
+    Exists(String),
+    /// An update: no label of that name exists.
+    Missing(String),
+    /// Anything else.
+    Other(String),
+}
+
+impl Refused {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Refused::Exists(m) | Refused::Missing(m) | Refused::Other(m) => m,
+        }
+    }
+}
+
+/// Whether GitHub refused a create because the name is taken, read as `gh label create --force` reads it: a 422 whose
+/// one error is `already_exists` on `name`.
+fn name_taken(failure: &Failure) -> bool {
+    let body: String = failure.body.chars().filter(|c| !c.is_whitespace()).collect();
+    failure.status == Some(422)
+        && body.matches("\"code\":").count() == 1
+        && body.contains("\"code\":\"already_exists\"")
+        && body.contains("\"field\":\"name\"")
+}
+
+// The writes do not pass `--silent`: it would drop the body of an error too, and that body tells a taken name.
+
+pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), Refused> {
     let endpoint = format!("repos/{}/labels", repo.as_str());
     gh(&[
         "--method",
         "POST",
-        "--silent",
         &endpoint,
         "-f",
         &format!("name={}", label.name),
@@ -328,22 +389,15 @@ pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), String> {
         &format!("description={}", label.description),
     ])
     .map(drop)
+    .map_err(|f| if name_taken(&f) { Refused::Exists(f.message) } else { Refused::Other(f.message) })
 }
 
 /// Changes the color and description of the label GitHub knows as `name`. The name is not changed.
-pub(crate) fn update(repo: &Repo, name: &str, label: &Label) -> Result<(), String> {
+pub(crate) fn update(repo: &Repo, name: &str, label: &Label) -> Result<(), Refused> {
     let endpoint = format!("repos/{}/labels/{}", repo.as_str(), path_segment(name));
-    gh(&[
-        "--method",
-        "PATCH",
-        "--silent",
-        &endpoint,
-        "-f",
-        &format!("color={}", label.color),
-        "-f",
-        &format!("description={}", label.description),
-    ])
-    .map(drop)
+    gh(&["--method", "PATCH", &endpoint, "-f", &format!("color={}", label.color), "-f", &format!("description={}", label.description)])
+        .map(drop)
+        .map_err(|f| if f.status == Some(404) { Refused::Missing(f.message) } else { Refused::Other(f.message) })
 }
 
 #[cfg(test)]
@@ -530,6 +584,11 @@ mod tests {
 
     /// Runs `with_retries` against answers given in order, with a fake sleeper. Returns the result, the runs and the waits.
     fn retried(answers: &[(bool, String)]) -> (Result<String, String>, usize, Vec<u64>) {
+        let (result, runs, waits) = retried_with_status(answers);
+        (result.map_err(|f| f.message), runs, waits)
+    }
+
+    fn retried_with_status(answers: &[(bool, String)]) -> (Result<String, Failure>, usize, Vec<u64>) {
         let mut runs = 0;
         let mut waits = Vec::new();
         let result = with_retries(
@@ -593,6 +652,34 @@ mod tests {
     fn success_without_a_status_line_is_an_error() {
         let (result, _, _) = retried(&[(true, "bug\td73a4a\tx\n".to_string())]);
         assert!(result.unwrap_err().contains("no response headers"));
+    }
+
+    /// GitHub's answer to creating a label whose name is taken, as it sends it.
+    const TAKEN: &str = r#"{"message":"Validation Failed","errors":[{"resource":"Label","code":"already_exists","field":"name"}],"documentation_url":"https://docs.github.com/rest/issues/labels#create-a-label","status":"422"}"#;
+
+    #[test]
+    fn a_failure_keeps_the_status_and_body() {
+        let (result, _, _) = retried_with_status(&[(false, answer("422 Unprocessable Entity", &[], TAKEN))]);
+        let f = result.unwrap_err();
+        assert_eq!((f.status, f.body.as_str()), (Some(422), TAKEN));
+        let (result, _, _) = retried_with_status(&[(false, String::new())]);
+        assert_eq!(result.unwrap_err().status, None);
+    }
+
+    #[test]
+    fn a_taken_name_is_only_a_422_with_one_already_exists_error_on_the_name() {
+        let failure = |status, body: &str| Failure { status: Some(status), body: body.to_string(), message: String::new() };
+        assert!(name_taken(&failure(422, TAKEN)));
+        assert!(name_taken(&failure(422, &TAKEN.replace(',', ", ").replace(':', ": "))));
+        for (status, body) in [
+            (400, TAKEN.to_string()),
+            (422, TAKEN.replace("already_exists", "invalid")),
+            (422, TAKEN.replace("\"field\":\"name\"", "\"field\":\"color\"")),
+            (422, TAKEN.replace("}]", "},{\"resource\":\"Label\",\"code\":\"invalid\",\"field\":\"color\"}]")),
+            (422, r#"{"message":"Validation Failed"}"#.to_string()),
+        ] {
+            assert!(!name_taken(&failure(status, &body)), "{status} {body}");
+        }
     }
 
     #[test]
