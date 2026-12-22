@@ -44,6 +44,13 @@ asked anything. All pages of labels are read, and a failed read is an error, nev
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
 
+A rate limit (a 429, or a 403 with `retry-after` or `x-ratelimit-remaining: 0`) on a read or a write is waited out and
+the same request is sent again, as [GitHub asks](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit):
+the wait is `retry-after` seconds, else until `x-ratelimit-reset` (one second more), else one minute, doubled on each
+further try. A refused request changed nothing, so sending it again is safe. A request is sent at most 4 times, and one
+wait is at most 300 seconds: a longer wait stops the run at once, without waiting. Every wait is printed. Any other 403
+stops at once.
+
 GitHub is reached by running `gh api --hostname github.com` as a child process, with `GH_HOST` and `GH_REPO` removed from
 its environment, so neither can move a write; the host is printed with the repository. `gh` already holds the login, so repo-upkeep never reads,
 passes on or prints a token, and no HTTP or JSON crate is added. Text that comes back is printed with control
@@ -107,8 +114,8 @@ is run there only to read (`GIT_OPTIONAL_LOCKS=0`). A whole copy of the template
 | 1 | `labels` or `template status` found differences and changed nothing |
 | 2 | No answer: no subcommand, or a wrong command line |
 | 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), or the template has no new-tool skill |
-| 4 | GitHub or the template could not be read (no network, no such repository), `gh` or `git` could not be run, or the repository is not named |
-| 5 | `labels --apply` failed partway; the message lists what was done |
+| 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named |
+| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
 
 ## License
