@@ -156,7 +156,7 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
         } else if show(name) != name {
             // A second label that looks like the first; `show` and this check are the same rule.
             errors.push(format!(
-                "line {n}: the name {} has a character that does not show ({}); delete it",
+                "line {n}: the name {} has a character that does not show ({}); delete it, and if GitHub has a label of this name, rename that first",
                 q(name),
                 hidden_codes(name).join(", ")
             ));

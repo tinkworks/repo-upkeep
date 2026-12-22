@@ -46,7 +46,8 @@ character, white space other than the ordinary space (U+00A0 NO-BREAK SPACE, U+3
 others in Unicode's `White_Space`), or in Unicode's `Default_Ignorable_Code_Point` (U+200B ZERO WIDTH SPACE, direction
 marks, U+00AD SOFT HYPHEN, U+FEFF, variation selectors, tag characters and the rest), as of Unicode 18.0. Emoji still
 work: U+FE0F after an emoji (`⚠️`) or in a keycap (`1️⃣`), and U+200D between two emoji (`👩‍💻`, `🏳️‍🌈`, `🧑🏽‍🚀`),
-are part of what is shown. A flag of a region such as England is refused, as its tag characters do not show. The same
+are part of what is shown. A flag of a region such as England is refused, as its tag characters do not show. So is a word that needs U+200C or U+200D, as some in Persian and
+Sinhala do. The same
 rule decides what is printed escaped as `\u{..}`. All pages of labels are read, and a failed read is an error, never "no difference". After `--apply` the
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
