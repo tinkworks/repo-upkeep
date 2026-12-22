@@ -9,6 +9,7 @@ use clap::Args as ClapArgs;
 
 use crate::Exit;
 use crate::github::{self, Repo};
+use crate::unicode;
 
 /// GitHub's limits on a label.
 const MAX_NAME: usize = 50;
@@ -38,19 +39,32 @@ pub(crate) fn is_color(text: &str) -> bool {
     text.len() == 6 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Text from outside, made safe to print: control and invisible direction characters become `\u{..}`.
+/// Text from outside, made safe to print: a character that does not show (`unicode::hidden`: control characters,
+/// invisible ones, spaces other than U+0020) becomes `\u{..}`.
 pub(crate) fn show(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let hidden =
-            c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-        if hidden {
+    for (i, &c) in chars.iter().enumerate() {
+        if unicode::hidden(&chars, i) {
             out.extend(c.escape_unicode());
         } else {
             out.push(c);
         }
     }
     out
+}
+
+/// The characters of `text` that `show` escapes, each once, as `U+200B`.
+fn hidden_codes(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut codes: Vec<String> = Vec::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let code = format!("U+{:04X}", u32::from(c));
+        if unicode::hidden(&chars, i) && !codes.contains(&code) {
+            codes.push(code);
+        }
+    }
+    codes
 }
 
 /// The name field as the file writes it. A name that starts with `#` (a comment otherwise) or `"` is written in double
@@ -77,7 +91,7 @@ fn unquote_name(field: &str) -> Result<String, String> {
 #[cfg(test)]
 fn file_line(label: &Label) -> Result<String, String> {
     let name = &label.name;
-    if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+    if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || show(name) != *name {
         return Err(format!("the name {} cannot be written in the file", show(name)));
     }
     let name = if name.starts_with(['#', '"']) { format!("\"{}\"", name.replace('"', "\"\"")) } else { name.clone() };
@@ -89,6 +103,11 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
     let mut labels: Vec<Label> = Vec::new();
     let mut errors = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
+    // Refused, not stripped: it would become part of the first name, and the editor that wrote it can leave it out.
+    let text = text.strip_prefix('\u{feff}').map_or(text, |rest| {
+        errors.push("line 1: the file starts with a byte-order mark (U+FEFF); save it as UTF-8 without one".to_string());
+        rest
+    });
     for (i, line) in text.split('\n').enumerate() {
         let n = i + 1;
         if line.is_empty() {
@@ -134,6 +153,13 @@ fn parse_file(text: &str) -> Result<Vec<Label>, Vec<String>> {
         }
         if [name, description].iter().any(|t| t.chars().any(char::is_control)) {
             errors.push(format!("line {n}: a control character (is it a CRLF line ending?)"));
+        } else if show(name) != name {
+            // A second label that looks like the first; `show` and this check are the same rule.
+            errors.push(format!(
+                "line {n}: the name {} has a character that does not show ({}); delete it, and if GitHub has a label of this name, rename that first",
+                q(name),
+                hidden_codes(name).join(", ")
+            ));
         }
         if errors.len() > before {
             continue;
@@ -444,6 +470,39 @@ mod tests {
     }
 
     #[test]
+    fn a_byte_order_mark_is_refused_with_its_own_message() {
+        let errors = parse_file("\u{feff}bug\tffffff\tx\n").unwrap_err();
+        assert_eq!(errors, ["line 1: the file starts with a byte-order mark (U+FEFF); save it as UTF-8 without one"]);
+        // The rest of the file is still checked.
+        let errors = parse_file("\u{feff}bug\tffffff\tx\nok\tzzzzzz\n").unwrap_err();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[1].starts_with("line 2: the color"), "{errors:?}");
+    }
+
+    #[test]
+    fn a_name_with_a_character_that_does_not_show_is_refused_with_its_line() {
+        for c in ['\u{200b}', '\u{feff}', '\u{200d}', '\u{200e}', '\u{202e}', '\u{2060}', '\u{ad}', '\u{a0}', '\u{fe0f}'] {
+            let errors = parse_file(&format!("ok\tffffff\nb{c}ug\tffffff\tx\n")).unwrap_err();
+            let code = format!("U+{:04X}", u32::from(c));
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].starts_with("line 2: the name \"b\\u{") && errors[0].contains(&code), "{errors:?}");
+        }
+        // In the description it is printed escaped, not refused: it cannot make a second label.
+        assert!(parse_file("bug\tffffff\ta\u{200b}b\n").is_ok());
+    }
+
+    #[test]
+    fn emoji_names_are_kept() {
+        let names = ["🐛 bug", "⚠️ breaking", "1️⃣ first", "👩‍💻 dev", "🏳️‍🌈", "🧑🏽‍🚀 launch", "👁️‍🗨️", "❤️‍🔥 hot"];
+        let text: String = names.iter().map(|n| format!("{n}\tffffff")).collect::<Vec<_>>().join("\n");
+        let got: Vec<String> = parse_file(&text).unwrap().into_iter().map(|l| l.name).collect();
+        assert_eq!(got, names);
+        for name in names {
+            assert_eq!(show(name), name);
+        }
+    }
+
+    #[test]
     fn a_name_starting_with_a_hash_is_written_in_quotes() {
         let got = parse_file("# comment\n\"#1 priority\"\tffffff\tx\n\"a\"\"b\"\t000000\n").unwrap();
         assert_eq!(got, vec![label("#1 priority", "ffffff", "x"), label("a\"b", "000000", "")]);
@@ -480,11 +539,13 @@ mod tests {
             label("a#b", "123456", "# not a comment"),
             label("good first issue", "7057ff", "tab-free"),
             label("área", "00ff00", "é"),
+            label("👩‍💻 dev", "00ff00", "❤️"),
         ];
         let text: String = labels.iter().map(|l| file_line(l).unwrap()).collect();
         assert_eq!(parse_file(&text).unwrap(), labels);
         assert!(file_line(&label(" x", "ffffff", "")).is_err());
         assert!(file_line(&label("a\tb", "ffffff", "")).is_err());
+        assert!(file_line(&label("b\u{200b}ug", "ffffff", "")).is_err());
     }
 
     #[test]

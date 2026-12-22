@@ -596,6 +596,30 @@ exit 0
     }
 
     #[test]
+    fn a_lookalike_name_stops_before_gh_is_asked_anything() {
+        for (name, text, says) in [
+            ("bom", "\u{feff}bug\td73a4a\tSomething is broken\n", "byte-order mark"),
+            ("zwsp", "bug\u{200b}\td73a4a\tSomething is broken\n", "U+200B"),
+        ] {
+            let f = Fake::new(name);
+            f.set("labels.tsv", text).set("page-1", ALL_THREE);
+            let o = f.run(&["--apply"]);
+            assert_eq!(o.status.code(), Some(3), "{name}: {}{}", out(&o), err(&o));
+            assert!(err(&o).contains("line 1: ") && err(&o).contains(says), "{name}: {}", err(&o));
+            assert_eq!(f.log(), "", "{name}");
+        }
+    }
+
+    #[test]
+    fn an_emoji_name_reaches_github() {
+        let f = Fake::new("emoji");
+        f.set("labels.tsv", "👩‍💻 dev\tffffff\tx\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(6), "{}", err(&o));
+        assert!(f.writes().contains("name=👩\u{200d}💻 dev "), "{}", f.writes());
+    }
+
+    #[test]
     fn a_missing_file_is_an_error() {
         let f = Fake::new("missing");
         fs::remove_file(f.dir.join("labels.tsv")).expect("remove");

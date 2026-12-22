@@ -40,7 +40,15 @@ is written in double quotes, `"` inside doubled (`"#1 priority"`); a `#` line th
 second field) is an error, not a comment.
 
 The file is checked first: a broken line, a wrong color, a name twice or no label at all is an error before GitHub is
-asked anything. All pages of labels are read, and a failed read is an error, never "no difference". After `--apply` the
+asked anything. So is a byte-order mark at the start of the file, and a name with a character that does not show, since
+GitHub would take it as a second label that looks like the first. A character does not show if it is a control
+character, white space other than the ordinary space (U+00A0 NO-BREAK SPACE, U+3000 IDEOGRAPHIC SPACE and the
+others in Unicode's `White_Space`), or in Unicode's `Default_Ignorable_Code_Point` (U+200B ZERO WIDTH SPACE, direction
+marks, U+00AD SOFT HYPHEN, U+FEFF, variation selectors, tag characters and the rest), as of Unicode 18.0. Emoji still
+work: U+FE0F after an emoji (`⚠️`) or in a keycap (`1️⃣`), and U+200D between two emoji (`👩‍💻`, `🏳️‍🌈`, `🧑🏽‍🚀`),
+are part of what is shown. A flag of a region such as England is refused, as its tag characters do not show. So is a word that needs U+200C or U+200D, as some in Persian and
+Sinhala do. The same
+rule decides what is printed escaped as `\u{..}`. All pages of labels are read, and a failed read is an error, never "no difference". After `--apply` the
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
 
