@@ -3,7 +3,10 @@
 //! `gh` already holds the user's login. Running it means this tool never reads, passes on or prints a token, and
 //! needs no HTTP or JSON crate. The answer is cut down to tab-separated rows by `gh`'s own `--jq`.
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -117,12 +120,60 @@ impl Failure {
     }
 }
 
-/// Runs `gh api` and returns the body it printed. A rate-limited request is sent again after the wait GitHub asks for.
-fn gh(args: &[&str]) -> Result<String, Failure> {
+/// Whether a request changes something on GitHub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Read,
+    Write,
+}
+
+/// GitHub asks for at least this long between two requests that change something, to help avoid its secondary rate limits.
+const WRITE_GAP: Duration = Duration::from_secs(1);
+
+/// Whether this process has sent a write. One flag for the whole run, not one per repository, so the pause between two
+/// writes holds whichever repositories they go to.
+static WROTE: AtomicBool = AtomicBool::new(false);
+
+/// Runs `gh api` and returns the body it printed. Every write but the first is sent one second after the one before;
+/// a rate-limited request is sent again after the wait GitHub asks for.
+fn gh(kind: Kind, args: &[&str]) -> Result<String, Failure> {
     let now = || SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    #[expect(clippy::disallowed_methods, reason = "a rate limit names a time to wait, and no event marks its end")]
-    let sleep = thread::sleep;
-    with_retries(|| run_gh(args), sleep, now)
+    send(kind, args, &WROTE, run_gh, sleep, now)
+}
+
+/// Waits. A debug build given `REPO_UPKEEP_TEST_WAITS`, a file, adds a line `wait <milliseconds> ms` to it instead of
+/// waiting, so `tests/cli.rs` sees the waits of the built binary without taking the time. A release build ignores it.
+fn sleep(wait: Duration) {
+    if cfg!(debug_assertions)
+        && let Some(path) = std::env::var_os("REPO_UPKEEP_TEST_WAITS")
+        && OpenOptions::new().create(true).append(true).open(path).and_then(|mut f| writeln!(f, "wait {} ms", wait.as_millis())).is_ok()
+    {
+        return;
+    }
+    #[expect(clippy::disallowed_methods, reason = "GitHub names a time to wait, and no event marks its end")]
+    thread::sleep(wait);
+}
+
+/// Sends one request through `run`. A write after an earlier one (`wrote`) is first paused `WRITE_GAP`. A write sent
+/// again after a rate limit is not paused once more: the rate-limit wait spaces it, and is made at least `WRITE_GAP`.
+fn send(
+    kind: Kind,
+    args: &[&str],
+    wrote: &AtomicBool,
+    mut run: impl FnMut(&[&str]) -> Result<Ran, String>,
+    mut sleep: impl FnMut(Duration),
+    now: impl Fn() -> u64,
+) -> Result<String, Failure> {
+    let least = match kind {
+        Kind::Read => Duration::ZERO,
+        Kind::Write => {
+            if wrote.swap(true, Ordering::Relaxed) {
+                sleep(WRITE_GAP);
+            }
+            WRITE_GAP
+        }
+    };
+    with_retries(|| run(args), sleep, now, least)
 }
 
 /// What one run of `gh api --include` gave.
@@ -154,11 +205,13 @@ const MAX_WAIT: Duration = Duration::from_secs(300);
 /// The wait when GitHub names none, doubled on each further try: "wait for at least one minute".
 const DEFAULT_WAIT: Duration = Duration::from_secs(60);
 
-/// Runs `run` until it succeeds, fails other than by a rate limit, or a cap is reached. Every wait goes through `sleep`.
+/// Runs `run` until it succeeds, fails other than by a rate limit, or a cap is reached. Every wait goes through `sleep`,
+/// and is at least `least`.
 fn with_retries(
     mut run: impl FnMut() -> Result<Ran, String>,
     mut sleep: impl FnMut(Duration),
     now: impl Fn() -> u64,
+    least: Duration,
 ) -> Result<String, Failure> {
     let mut tries = 1;
     loop {
@@ -191,6 +244,7 @@ fn with_retries(
             return Err(Failure::plain(format!("{message}; GitHub still limits the rate after {MAX_TRIES} tries; run again later")));
         }
         tries += 1;
+        let wait = wait.max(least);
         eprintln!("repo-upkeep: GitHub limits the rate (HTTP {status}); waiting {} s, then try {tries} of {MAX_TRIES}", wait.as_secs());
         sleep(wait);
     }
@@ -265,7 +319,7 @@ pub(crate) fn read_labels(repo: &Repo) -> Result<Vec<Label>, String> {
     let mut labels: Vec<Label> = Vec::new();
     for page in 1..=MAX_PAGES {
         let endpoint = format!("repos/{}/labels?per_page={PAGE}&page={page}", repo.as_str());
-        let text = gh(&[&endpoint, "--jq", ".[] | [.name, .color, (.description // \"\")] | @tsv"]).map_err(|f| f.message)?;
+        let text = gh(Kind::Read, &[&endpoint, "--jq", ".[] | [.name, .color, (.description // \"\")] | @tsv"]).map_err(|f| f.message)?;
         let rows = parse_rows(&text).map_err(|e| format!("page {page}: {e}"))?;
         if rows.is_empty() {
             return Ok(labels);
@@ -334,7 +388,7 @@ fn path_segment(name: &str) -> String {
 /// The label GitHub has under `name`, in any letter case, as GitHub writes the name. `None` if it has none (404).
 pub(crate) fn read_label(repo: &Repo, name: &str) -> Result<Option<Label>, String> {
     let endpoint = format!("repos/{}/labels/{}", repo.as_str(), path_segment(name));
-    match gh(&[&endpoint, "--jq", "[.name, .color, (.description // \"\")] | @tsv"]) {
+    match gh(Kind::Read, &[&endpoint, "--jq", "[.name, .color, (.description // \"\")] | @tsv"]) {
         Ok(text) => match parse_rows(&text)?[..] {
             [ref label] => Ok(Some(label.clone())),
             _ => Err(format!("reading the label {} gave not one row: {}", show(name), show(&text))),
@@ -377,17 +431,20 @@ fn name_taken(failure: &Failure) -> bool {
 
 pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), Refused> {
     let endpoint = format!("repos/{}/labels", repo.as_str());
-    gh(&[
-        "--method",
-        "POST",
-        &endpoint,
-        "-f",
-        &format!("name={}", label.name),
-        "-f",
-        &format!("color={}", label.color),
-        "-f",
-        &format!("description={}", label.description),
-    ])
+    gh(
+        Kind::Write,
+        &[
+            "--method",
+            "POST",
+            &endpoint,
+            "-f",
+            &format!("name={}", label.name),
+            "-f",
+            &format!("color={}", label.color),
+            "-f",
+            &format!("description={}", label.description),
+        ],
+    )
     .map(drop)
     .map_err(|f| if name_taken(&f) { Refused::Exists(f.message) } else { Refused::Other(f.message) })
 }
@@ -395,9 +452,12 @@ pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), Refused> {
 /// Changes the color and description of the label GitHub knows as `name`. The name is not changed.
 pub(crate) fn update(repo: &Repo, name: &str, label: &Label) -> Result<(), Refused> {
     let endpoint = format!("repos/{}/labels/{}", repo.as_str(), path_segment(name));
-    gh(&["--method", "PATCH", &endpoint, "-f", &format!("color={}", label.color), "-f", &format!("description={}", label.description)])
-        .map(drop)
-        .map_err(|f| if f.status == Some(404) { Refused::Missing(f.message) } else { Refused::Other(f.message) })
+    gh(
+        Kind::Write,
+        &["--method", "PATCH", &endpoint, "-f", &format!("color={}", label.color), "-f", &format!("description={}", label.description)],
+    )
+    .map(drop)
+    .map_err(|f| if f.status == Some(404) { Refused::Missing(f.message) } else { Refused::Other(f.message) })
 }
 
 #[cfg(test)]
@@ -599,8 +659,84 @@ mod tests {
             },
             |d: Duration| waits.push(d.as_secs()),
             || 1_000,
+            Duration::ZERO,
         );
         (result, runs, waits)
+    }
+
+    /// Sends `requests` in order through `send`, sharing one `wrote` flag and one fake sleeper, and answers each try
+    /// from `answers` in order. Returns the results, what each try was sent as, and the waits in seconds.
+    fn sent(requests: &[(Kind, &str)], answers: &[(bool, String)]) -> (Vec<Result<String, String>>, Vec<String>, Vec<u64>) {
+        let wrote = AtomicBool::new(false);
+        let mut tries = Vec::new();
+        let mut waits = Vec::new();
+        let mut results = Vec::new();
+        for (kind, endpoint) in requests {
+            let result = send(
+                *kind,
+                &[endpoint],
+                &wrote,
+                |args: &[&str]| {
+                    let (ok, stdout) = answers.get(tries.len()).cloned().expect("asked more often than the test answers");
+                    tries.push(args.join(" "));
+                    Ok(Ran { ok, exit: "exit status: 1".into(), stdout: stdout.into_bytes(), stderr: b"gh: limited\n".to_vec() })
+                },
+                |d: Duration| waits.push(d.as_secs()),
+                || 1_000,
+            );
+            results.push(result.map_err(|f| f.message));
+        }
+        (results, tries, waits)
+    }
+
+    fn ok() -> (bool, String) {
+        (true, answer("200 OK", &[], ""))
+    }
+
+    #[test]
+    fn every_write_but_the_first_is_paused_one_second_and_reads_never() {
+        use Kind::{Read, Write};
+        let requests = [(Read, "r1"), (Read, "r2"), (Write, "w1"), (Read, "r3"), (Read, "r4"), (Write, "w2"), (Write, "w3"), (Read, "r5")];
+        let (results, tries, waits) = sent(&requests, &vec![ok(); requests.len()]);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(tries, ["r1", "r2", "w1", "r3", "r4", "w2", "w3", "r5"]);
+        assert_eq!(waits, [1, 1]);
+    }
+
+    #[test]
+    fn the_pause_counts_across_repositories() {
+        let requests = [(Kind::Write, "repos/a/one/labels"), (Kind::Write, "repos/b/two/labels/x"), (Kind::Read, "repos/a/one/labels")];
+        let (_, tries, waits) = sent(&requests, &vec![ok(); 3]);
+        assert_eq!(tries, ["repos/a/one/labels", "repos/b/two/labels/x", "repos/a/one/labels"]);
+        assert_eq!(waits, [1]);
+    }
+
+    #[test]
+    fn a_write_sent_again_after_a_rate_limit_is_not_paused_twice() {
+        // w2 is paused before its first try, then waits out the limit only: 7 s, not 7 + 1.
+        let requests = [(Kind::Write, "w1"), (Kind::Write, "w2"), (Kind::Write, "w3")];
+        let (results, tries, waits) = sent(&requests, &[ok(), limited("7"), ok(), ok()]);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(tries, ["w1", "w2", "w2", "w3"]);
+        assert_eq!(waits, [1, 7, 1]);
+    }
+
+    #[test]
+    fn a_write_is_sent_again_no_sooner_than_one_second_and_a_read_as_github_says() {
+        // The first write of the run is limited: no pause before it, and `Retry-After: 0` still waits a second.
+        let requests = [(Kind::Write, "w1"), (Kind::Read, "r1"), (Kind::Write, "w2")];
+        let (results, tries, waits) = sent(&requests, &[limited("0"), ok(), limited("0"), ok(), ok()]);
+        assert!(results.iter().all(Result::is_ok), "{results:?}");
+        assert_eq!(tries, ["w1", "w1", "r1", "r1", "w2"]);
+        assert_eq!(waits, [1, 0, 1]);
+    }
+
+    #[test]
+    fn a_failed_write_still_counts_as_a_write() {
+        let requests = [(Kind::Write, "w1"), (Kind::Write, "w2")];
+        let (results, _, waits) = sent(&requests, &[(false, answer("422 Unprocessable Entity", &[], "{}")), ok()]);
+        assert!(results[0].is_err() && results[1].is_ok(), "{results:?}");
+        assert_eq!(waits, [1]);
     }
 
     fn limited(retry_after: &str) -> (bool, String) {

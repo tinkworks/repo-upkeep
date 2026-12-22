@@ -62,9 +62,18 @@ cannot loop. A 422 for any other reason stops the run. The summary names the lab
 A rate limit (a 429, or a 403 with `retry-after` or `x-ratelimit-remaining: 0`) on a read or a write is waited out and
 the same request is sent again, as [GitHub asks](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api#exceeding-the-rate-limit):
 the wait is `retry-after` seconds, else until `x-ratelimit-reset` (one second more), else one minute, doubled on each
-further try. A refused request changed nothing, so sending it again is safe. A request is sent at most 4 times, and one
-wait is at most 300 seconds: a longer wait stops the run at once, without waiting. Every wait is printed. Any other 403
+further try; a write waits at least one second, as below. A refused request changed nothing, so sending it again is safe. A request is sent at most 4 times, and one
+wait is at most 300 seconds: a longer wait stops the run at once, without waiting. Every rate-limit wait is printed. Any other 403
 stops at once.
+
+`--apply` pauses one second between two writes (a create or a change, also one GitHub refuses), as GitHub's
+[best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#pause-between-mutative-requests)
+ask of an integration that makes many: there is no pause before the first write or after the last, and reads are never
+paused. This costs about a second per label written: n writes take n - 1 seconds of pauses, on top of the time GitHub
+takes to answer, and a label repaired after a race takes two writes. Before writing more than one label the run prints
+about how long the pauses take. A write sent again after a rate limit is not paused a second time: the wait spaces it, and is
+made at least one second. The pause is a full second whatever came between the two writes, and holds across the whole run, whichever
+repository each write goes to.
 
 GitHub is reached by running `gh api --hostname github.com` as a child process, with `GH_HOST` and `GH_REPO` removed from
 its environment, so neither can move a write; the host is printed with the repository. `gh` already holds the login, so repo-upkeep never reads,

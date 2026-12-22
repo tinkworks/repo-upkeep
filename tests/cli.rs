@@ -29,7 +29,8 @@ mod labels {
     /// arguments contain the text of `fail-on` with 403; of `exists-on` with GitHub's 422 for a taken name; of
     /// `gone-on` with 404; of `invalid-on` with a 422 for a bad color. A call whose arguments contain the text of
     /// `limit-on` is refused `limit-times` times (default once) with the status in `limit-status` and the headers in
-    /// `limit-headers`. A refused write is not recorded in `writes`.
+    /// `limit-headers`. A refused write is not recorded in `writes`. The binary adds its waits to `log` as `wait N ms`
+    /// lines instead of waiting (`REPO_UPKEEP_TEST_WAITS`, which a debug build reads), between the calls it makes.
     const FAKE_GH: &str = r#"#!/bin/sh
 PATH=/usr/bin:/bin
 dir=$FAKE_DIR
@@ -118,6 +119,7 @@ exit 0
                 .args(args)
                 .env("PATH", self.dir.join("bin"))
                 .env("FAKE_DIR", &self.dir)
+                .env("REPO_UPKEEP_TEST_WAITS", self.dir.join("log"))
                 .output()
                 .expect("run repo-upkeep")
         }
@@ -132,6 +134,25 @@ exit 0
 
         fn writes(&self) -> String {
             fs::read_to_string(self.dir.join("writes")).unwrap_or_default()
+        }
+
+        /// The log in order, each call cut down to `read`, `POST <name>` or `PATCH <name>`, and each wait as `wait N ms`.
+        fn timeline(&self) -> String {
+            let step = |line: &str| {
+                if line.starts_with("wait ") {
+                    return line.to_string();
+                }
+                let Some(write) = line.split(" --method ").nth(1) else {
+                    return "read".to_string();
+                };
+                let (method, rest) = write.split_once(' ').unwrap_or((write, ""));
+                let name = match method {
+                    "POST" => rest.split(" -f name=").nth(1).and_then(|r| r.split(' ').next()).unwrap_or(""),
+                    _ => rest.split(' ').next().and_then(|e| e.rsplit('/').next()).unwrap_or(""),
+                };
+                format!("{method} {name}")
+            };
+            self.log().lines().map(step).collect::<Vec<_>>().join(", ")
         }
     }
 
@@ -156,6 +177,7 @@ exit 0
             .env("FAKE_DIR", &f.dir)
             .env("GH_HOST", "other.example")
             .env("GH_REPO", "x/y")
+            .env("REPO_UPKEEP_TEST_WAITS", f.dir.join("waits"))
             .output()
             .expect("run");
         let stdout = out(&o);
@@ -166,6 +188,7 @@ exit 0
             assert!(line.starts_with("api --hostname github.com --include "), "{line}");
         }
         assert!(f.writes().contains("POST"), "{}", f.writes());
+        assert_eq!(fs::read_to_string(f.dir.join("waits")).unwrap_or_default(), "wait 1000 ms\n", "two creates, one pause");
         for line in f.envs().lines() {
             assert_eq!(line, "GH_HOST=unset GH_REPO=unset");
         }
@@ -224,6 +247,7 @@ exit 0
             assert!(out(&o).contains("no difference"));
         }
         assert_eq!(f.writes(), "");
+        assert!(!f.log().contains("wait"), "{}", f.log());
     }
 
     #[test]
@@ -246,6 +270,8 @@ exit 0
         let w = f.writes();
         assert!(w.contains("--method POST repos/o/r/labels -f name=new-one -f color=111111 -f description=New"), "{w}");
         assert_eq!(w.lines().count(), 1, "only the missing label is written: {w}");
+        assert_eq!(f.timeline(), "read, read, POST new-one, read, read", "one write is not paused");
+        assert!(!out(&o).contains("one second apart"), "one write has no pause to announce: {}", out(&o));
         assert!(out(&o).contains("GitHub now has 3 labels"), "{}", out(&o));
     }
 
@@ -331,6 +357,16 @@ exit 0
 
     const ABC: &str = "a\t111111\tA\nb\t222222\tB\nc\t333333\tC\n";
 
+    #[test]
+    fn writes_are_one_second_apart_and_nothing_else_waits() {
+        let f = Fake::new("spaced");
+        f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("after-page-1", ABC);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(f.timeline(), "read, read, PATCH a, wait 1000 ms, POST b, wait 1000 ms, POST c, read, read");
+        assert!(out(&o).contains("writing 3 labels one second apart, as GitHub asks: about 2 s of pauses\n"), "{}", out(&o));
+    }
+
     /// The calls whose arguments contain `text`.
     fn calls(f: &Fake, text: &str) -> usize {
         f.log().lines().filter(|l| l.contains(text)).count()
@@ -348,6 +384,8 @@ exit 0
         assert!(w.contains("--method PATCH repos/o/r/labels/B -f color=222222 -f description=B"), "{w}");
         assert_eq!(w.lines().count(), 3, "a and c created, B changed: {w}");
         assert_eq!(calls(&f, "--method POST repos/o/r/labels -f name=b"), 1, "{}", f.log());
+        // The refused create was a write too, so the change after it is paused; the read between them is not.
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, read, wait 1000 ms, PATCH B, wait 1000 ms, POST c, read, read");
         let s = out(&o);
         assert!(s.contains("changed: \"a\", \"b\", \"c\"\n"), "{s}");
         assert!(s.contains("created after the read, so changed instead: \"b\"\n"), "{s}");
@@ -486,15 +524,24 @@ exit 0
 
     #[test]
     fn a_write_refused_with_429_is_sent_again_and_the_run_ends_with_0() {
-        // `Retry-After: 0` keeps the test from waiting; the waits themselves are tested with a fake sleeper in github.rs.
         let f = limited("rate-limit-429", "429 Too Many Requests", "Retry-After: 0\n", 1);
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-        assert!(err(&o).contains("GitHub limits the rate (HTTP 429); waiting 0 s, then try 2 of 4"), "{}", err(&o));
+        // A write is sent again no sooner than a second, whatever GitHub says.
+        assert!(err(&o).contains("GitHub limits the rate (HTTP 429); waiting 1 s, then try 2 of 4"), "{}", err(&o));
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 1000 ms, POST b, wait 1000 ms, POST c, read, read");
         assert_eq!(tries_of_b(&f), 2, "{}", f.log());
         let w = f.writes();
         assert_eq!(w.lines().count(), 3, "{w}");
         assert!(out(&o).contains("changed: \"a\", \"b\", \"c\""), "{}", out(&o));
+    }
+
+    #[test]
+    fn a_write_sent_again_after_a_rate_limit_is_not_paused_twice() {
+        let f = limited("rate-limit-spaced", "429 Too Many Requests", "Retry-After: 3\n", 1);
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 3000 ms, POST b, wait 1000 ms, POST c, read, read");
     }
 
     #[test]
@@ -547,6 +594,7 @@ exit 0
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         assert!(out(&o).contains("no difference"), "{}", out(&o));
         assert_eq!(f.log().lines().filter(|l| l.contains("&page=1")).count(), 2, "{}", f.log());
+        assert_eq!(f.timeline(), "read, wait 0 ms, read, read", "a read waits as GitHub says");
     }
 
     #[test]
