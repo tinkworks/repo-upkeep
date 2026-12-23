@@ -48,6 +48,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   build given `REPO_UPKEEP_TEST_WAITS` (a file) writes the waits there instead of waiting; `tests/cli.rs` uses it.
 - `src/template.rs`: `template status`: which files the template's `scaffold.py` and `releases.py` give a tool, and how
   each is compared. Mirrors those scripts; a change there is copied here.
+- `src/intended.rs`: the list of intended differences (`.github/template-differences.txt`): reads it, and says why an
+  entry no longer holds. An entry must not depend on `State`: a shallow clone, as in CI, can't tell `changed` from `both`.
 - `src/git.rs`: runs `git`: reads the repository (never writes it), and clones the template without file contents
   into a scratch folder that is removed afterwards.
 - `tests/cli.rs`: runs the built binary.

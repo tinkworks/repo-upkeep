@@ -83,11 +83,11 @@ characters escaped.
 ## Template status
 
 ```bash
-repo-upkeep template status [--template URL] [--dir PATH]
+repo-upkeep template status [--template URL] [--dir PATH] [--entries]
 ```
 
 Says which files a tool made from the template ([tinkworks/rust-build](https://github.com/tinkworks/rust-build), with
-its new-tool skill) no longer has in the template's current form, one line each, and changes nothing. A line starts
+its new-tool skill) no longer has in the template's current form, one line per difference, and changes nothing. A line starts
 with what is wrong:
 
 | Word | Means |
@@ -130,14 +130,41 @@ compared are fetched in one request; the folder is removed afterwards. The repos
 is run there only to read (`GIT_OPTIONAL_LOCKS=0`). A whole copy of the template, made with `init.py` and recording
 `.template.toml`, is refused: the template's `scripts/template/update.sh` answers for it.
 
+### Intended differences
+
+A repository lists the differences it means to keep in `.github/template-differences.txt`, one per line, with a reason:
+
+```text
+# file: difference: reason
+rust-toolchain.toml: content 57ef39fe93d7c441, template 0f18d26495c7ffcd: Others link this library: it stays on Rust 1.99
+clippy.toml: msrv 1.99, template 1.100: Others link this library: it stays on Rust 1.99
+```
+
+A listed difference is still shown, with `; intended:` and its reason at the end of its line. With every difference
+listed the exit code is 0. `--entries` prints, after the report, the line for each difference not listed yet. Write the
+reason after its last colon: a line without a reason is an error, so the output can't be taken over as it is. An empty
+line, or one that starts with `#`, is skipped.
+
+An entry holds for one difference as it is now, on both sides, and stops holding when either side moves:
+
+- `content` is the file, by the start of its hash (git's, of its text with LF line endings). The commit and version of
+  a pinned action in a `uses:` line are left out, so Dependabot's updates don't end an entry. The template's side is its
+  file with the versions it pins now filled in: when the template raises a tool that the file names, the entry ends.
+- A tool or `msrv` is the version here and the version the template pins. `executable` is whether the file can be run:
+  an entry for a file's `content` doesn't cover it.
+
+An entry that matches no difference is an error. If the difference is still there in another form, the message says which
+side moved, the difference is reported as not listed, and the exit code is 1. If every difference that is left is listed,
+it is 3. The sums of a tool pinned at another version than the template's are only checked to be there, listed or not.
+
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
-| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again) |
-| 1 | `labels` or `template status` found differences and changed nothing |
+| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `template status`, no difference, or every one is listed as intended |
+| 1 | `labels` or `template status` found differences and changed nothing; for `template status`, at least one is not listed as intended |
 | 2 | No answer: no subcommand, or a wrong command line |
-| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), or the template has no new-tool skill |
+| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none |
 | 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named |
 | 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
