@@ -204,6 +204,21 @@ impl Template {
         Ok(out)
     }
 
+    /// What git calls a blob with these bytes. Nothing is stored.
+    pub(crate) fn hash(&self, bytes: &[u8]) -> Result<String, String> {
+        let mut cmd = self.git();
+        cmd.args(["hash-object", "--stdin"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|e| format!("cannot run git: {e}"))?;
+        // git prints nothing before it has read all of its input, so writing first cannot block.
+        let written = child.stdin.take().ok_or("git hash-object has no input")?.write_all(bytes);
+        let out = child.wait_with_output().map_err(|e| e.to_string())?;
+        let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if written.is_err() || !out.status.success() || !hex_name(&name) {
+            return Err(format!("git hash-object {}: {}", out.status, show(String::from_utf8_lossy(&out.stderr).trim())));
+        }
+        Ok(name)
+    }
+
     fn cat_batch(&self, oids: &[&String]) -> Result<Vec<(String, Vec<u8>)>, String> {
         let mut cmd = self.git();
         cmd.args(["cat-file", "--batch"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -221,6 +236,10 @@ impl Template {
         }
         parse_batch(&bytes)
     }
+}
+
+fn hex_name(name: &str) -> bool {
+    name.len() >= 40 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// `git cat-file --batch` output: `<oid> blob <size>\n<contents>\n` for each object.

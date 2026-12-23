@@ -16,6 +16,7 @@ use clap::{Args as ClapArgs, Subcommand};
 
 use crate::Exit;
 use crate::git::{self, File, Template, Version};
+use crate::intended::{self, Difference, Entry};
 use crate::labels::show;
 
 /// The template every tool is scaffolded from.
@@ -52,6 +53,10 @@ const TOOLS_TXT: &str = "ci/tools.txt";
 const TOOLS_SHA256: &str = "ci/tools.sha256";
 /// Where `scaffold.py` reads `{{msrv}}`: `workspace.package.rust-version`.
 const MANIFEST: &str = "Cargo.toml";
+/// What an entry calls whether a file can be run.
+const EXECUTABLE: &str = "executable";
+/// How much of a content's hash an entry holds.
+const HASH: usize = 16;
 /// What `scaffold.py` names the first commit: `Scaffold from owner/name@<commit>`.
 const RECORD: &str = "Scaffold from ";
 
@@ -69,6 +74,10 @@ pub(crate) struct StatusArgs {
     /// A folder in the repository to check. Its working tree is read, never written.
     #[arg(long, value_name = "PATH", default_value = ".")]
     dir: PathBuf,
+    /// After the report, print a line for `.github/template-differences.txt` for each difference not listed there.
+    /// The reason is left for you to write: without one the line is an error.
+    #[arg(long)]
+    entries: bool,
 }
 
 pub(crate) fn run(command: &Command) -> Exit {
@@ -146,6 +155,48 @@ impl Form {
     fn matches(&self, have: &[u8]) -> bool {
         self.values(have).is_some()
     }
+
+    /// The text with the template's own pins filled in, so that it changes when one of them does. A placeholder that
+    /// stands for the tool's own value, or that has no pin, stays as it is.
+    fn filled(&self, p: &Pinned) -> Vec<u8> {
+        let line = |parts: &Vec<Part>| -> String {
+            parts
+                .iter()
+                .map(|part| match part {
+                    Part::Text(text) => text.clone(),
+                    Part::Slot(name) => {
+                        let value = match name.split_once(':') {
+                            Some(("tool", of)) => p.tool(of).map(|v| format!("{of}@{v}")),
+                            Some(("version", of)) => p.tool(of).map(str::to_string),
+                            _ if name == "msrv" => p.msrv.clone(),
+                            _ if name == "actionlint-sha256" => p.tool("actionlint").and_then(|v| p.actionlint_sum(v)).map(str::to_string),
+                            _ => None,
+                        };
+                        value.unwrap_or_else(|| format!("{{{{{name}}}}}"))
+                    }
+                })
+                .collect()
+        };
+        self.0.iter().map(line).collect::<Vec<_>>().join("\n").into_bytes()
+    }
+}
+
+/// A file of the repository as an entry in the list of intended differences holds to it: all of it, but for line
+/// endings and the commit and version of a pinned action (`uses: owner/name@<commit> # v1.2.3`), which Dependabot raises
+/// and which are not compared in a file that is as the template has it either.
+fn held_to(have: &[u8]) -> Vec<u8> {
+    let Ok(text) = std::str::from_utf8(have) else { return have.to_vec() };
+    let line = |line: &str| -> String {
+        let start = line.trim_start().trim_start_matches("- ");
+        let Some(uses) = start.strip_prefix("uses: ") else { return line.to_string() };
+        match uses.split_once('@') {
+            Some((action, _)) if fits(&format!("action:{action}"), uses.trim_end()) => {
+                format!("{}uses: {action}@<pin>", &line[..line.len() - start.len()])
+            }
+            _ => line.to_string(),
+        }
+    };
+    text.replace("\r\n", "\n").split('\n').map(line).collect::<Vec<_>>().join("\n").into_bytes()
 }
 
 /// The text without what `strip.py --drop <every component>` removes: a line holding `strip:<name>`, and a block
@@ -327,11 +378,40 @@ impl State {
     }
 }
 
+/// What one side of a difference has.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Side {
+    Is(String),
+    /// Named by its hash.
+    Content(Vec<u8>),
+}
+
+impl From<&str> for Side {
+    fn from(text: &str) -> Self {
+        Self::Is(text.to_string())
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Finding {
     state: State,
     path: String,
     detail: String,
+    /// What an entry in the list of intended differences must name: `content`, `msrv`, a tool.
+    what: String,
+    here: Side,
+    template: Side,
+}
+
+impl Finding {
+    /// The finding as an entry names it. It must not depend on `state`: a shallow clone can't tell `changed` from `both`.
+    fn difference(&self, template: &Template) -> Result<Difference, String> {
+        let side = |side: &Side| match side {
+            Side::Is(text) => Ok(show(text)),
+            Side::Content(bytes) => template.hash(bytes).map(|h| h.get(..HASH).unwrap_or(&h).to_string()),
+        };
+        Ok(Difference { what: show(&self.what), here: side(&self.here)?, template: side(&self.template)? })
+    }
 }
 
 /// The file in the template commit the copy was made from.
@@ -350,6 +430,8 @@ struct Versions<'a> {
     history: Vec<(&'a str, &'a Form)>,
     then: Then<'a>,
     base: &'a str,
+    /// `now` with the template's pins filled in.
+    filled: &'a [u8],
 }
 
 fn short(commit: &str) -> &str {
@@ -358,7 +440,16 @@ fn short(commit: &str) -> &str {
 
 /// The one line for a file, or `None` when it is as the template has it now.
 fn compare(path: &str, have: Option<&[u8]>, v: &Versions) -> Option<Finding> {
-    let found = |state: State, detail: String| Some(Finding { state, path: path.to_string(), detail });
+    let found = |state: State, detail: String| {
+        Some(Finding {
+            state,
+            path: path.to_string(),
+            detail,
+            what: "content".to_string(),
+            here: have.map_or("missing".into(), |have| Side::Content(held_to(have))),
+            template: Side::Content(v.filled.to_vec()),
+        })
+    };
     let Some(have) = have else {
         let detail = match v.then {
             Then::Absent => format!("the template added it after {}", short(v.base)),
@@ -389,6 +480,9 @@ fn pinned_at(path: &str, what: &str, have: &str, want: &str) -> Option<Finding> 
         state: if older { State::Older } else { State::Differs },
         path: path.to_string(),
         detail: format!("{} {}; the template pins {}", show(what), show(have), show(want)),
+        what: what.to_string(),
+        here: have.into(),
+        template: want.into(),
     })
 }
 
@@ -399,16 +493,40 @@ fn compare_pins(have_txt: &str, have_sums: &str, want_txt: &str, want_sums: &str
     let have = pins(have_txt);
     let mut out = Vec::new();
     if have.is_empty() {
-        out.push(Finding { state: State::Differs, path: TOOLS_TXT.to_string(), detail: "pins no tool".to_string() });
+        out.push(Finding {
+            state: State::Differs,
+            path: TOOLS_TXT.to_string(),
+            detail: "pins no tool".to_string(),
+            what: "pins".to_string(),
+            here: "none".into(),
+            template: "some".into(),
+        });
     }
     for (name, have) in have {
         let sums_here = sums(have_sums, &name, &have);
-        let sums_found = |detail: String| Finding { state: State::Differs, path: TOOLS_SHA256.to_string(), detail };
+        let side = |sums: &BTreeSet<String>| {
+            if sums.is_empty() {
+                "none".into()
+            } else {
+                Side::Content(sums.iter().flat_map(|s| [s, "\n"]).collect::<String>().into_bytes())
+            }
+        };
+        let sums_found = |detail: String| Finding {
+            state: State::Differs,
+            path: TOOLS_SHA256.to_string(),
+            detail,
+            what: format!("sums of {name} {have}"),
+            here: side(&sums_here),
+            template: side(&sums(want_sums, &name, &have)),
+        };
         match want.iter().find(|(n, _)| *n == name) {
             None => out.push(Finding {
                 state: State::Differs,
                 path: TOOLS_TXT.to_string(),
                 detail: format!("{} {}; the template pins no {}", show(&name), show(&have), show(&name)),
+                what: name.clone(),
+                here: have.as_str().into(),
+                template: "none".into(),
             }),
             Some((_, want)) => match pinned_at(TOOLS_TXT, &name, &have, want) {
                 Some(finding) => out.push(finding),
@@ -432,6 +550,22 @@ struct Pinned {
     msrv: Option<String>,
 }
 
+impl Pinned {
+    fn tool(&self, name: &str) -> Option<&str> {
+        self.tools.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The sum of actionlint's Linux archive at a version.
+    fn actionlint_sum(&self, version: &str) -> Option<&str> {
+        let file = actionlint_archive(version);
+        self.sums.lines().find_map(|l| l.split_once(char::is_whitespace).filter(|(_, f)| f.trim() == file).map(|(s, _)| s))
+    }
+}
+
+fn actionlint_archive(version: &str) -> String {
+    format!("actionlint_{version}_linux_amd64.tar.gz")
+}
+
 /// `workspace.package.rust-version` of a `Cargo.toml`, where `scaffold.py` reads `{{msrv}}`.
 fn msrv(manifest: &str) -> Option<String> {
     let mut section = "";
@@ -451,7 +585,6 @@ fn msrv(manifest: &str) -> Option<String> {
 /// The versions and the checksum a file was filled in with, against what the template pins now. Adds a note for each
 /// value it cannot compare.
 fn compare_values(path: &str, values: &Values, p: &Pinned, notes: &mut BTreeSet<String>) -> Vec<Finding> {
-    let pin = |name: &str| p.tools.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     let mut out: Vec<Finding> = Vec::new();
     for (name, value) in values {
         let (kind, of) = name.split_once(':').unwrap_or((name, ""));
@@ -461,7 +594,7 @@ fn compare_values(path: &str, values: &Values, p: &Pinned, notes: &mut BTreeSet<
         };
         let found = match kind {
             "tool" | "version" => {
-                if let Some(want) = pin(of) {
+                if let Some(want) = p.tool(of) {
                     pinned_at(path, of, have, want)
                 } else {
                     notes.insert(format!("{}: {} {} not compared: the template pins no {}", show(path), show(of), show(have), show(of)));
@@ -477,15 +610,18 @@ fn compare_values(path: &str, values: &Values, p: &Pinned, notes: &mut BTreeSet<
                 }
             }
             "actionlint-sha256" => {
-                let used = values.iter().find(|(n, _)| n == "version:actionlint").map(|(_, v)| v.as_str()).or(pin("actionlint"));
-                let file = format!("actionlint_{}_linux_amd64.tar.gz", used.unwrap_or("?"));
-                let want = p.sums.lines().find_map(|l| l.split_once(char::is_whitespace).filter(|(_, f)| f.trim() == file).map(|(s, _)| s));
-                match want {
+                let used =
+                    values.iter().find(|(n, _)| n == "version:actionlint").map(|(_, v)| v.as_str()).or(p.tool("actionlint")).unwrap_or("?");
+                let file = actionlint_archive(used);
+                match p.actionlint_sum(used) {
                     Some(want) if want == value => None,
-                    Some(_) => Some(Finding {
+                    Some(want) => Some(Finding {
                         state: State::Differs,
                         path: path.to_string(),
                         detail: format!("actionlint-sha256 is not the template's sum of {}", show(&file)),
+                        what: "actionlint-sha256".to_string(),
+                        here: value.as_str().into(),
+                        template: want.into(),
                     }),
                     None => {
                         notes.insert(format!("{}: actionlint-sha256 not compared: the template has no sum of {}", show(path), show(&file)));
@@ -571,6 +707,15 @@ fn status(args: &StatusArgs) -> Exit {
              the new-tool skill so far, and the template's scripts/template/update.sh answers for a whole copy",
         );
     }
+    // Before the template is fetched: a broken list is an error whatever the comparison would say.
+    let entries = match read_here(&root, intended::FILE) {
+        Ok(None) => Vec::new(),
+        Ok(Some(bytes)) => match std::str::from_utf8(&bytes).map_err(|_| vec!["not UTF-8".to_string()]).and_then(intended::parse) {
+            Ok(entries) => entries,
+            Err(errors) => return fail(Exit::BadInput, &format!("{}: {}", intended::FILE, errors.join("\n  "))),
+        },
+        Err(e) => return fail(Exit::BadInput, &e),
+    };
     let record = match git::is_shallow(&root) {
         Ok(true) => Record::Unknown("a shallow clone has no first commit to read".to_string()),
         Ok(false) => match git::root_subjects(&root) {
@@ -607,22 +752,55 @@ fn status(args: &StatusArgs) -> Exit {
             None
         }
     };
-    match compare_all(&template, &head, base.as_deref(), &root) {
-        Ok(findings) => report(&findings, &head),
-        Err((exit, e)) => fail(exit, &e),
+    let findings = match compare_all(&template, &head, base.as_deref(), &root) {
+        Ok(findings) => findings,
+        Err((exit, e)) => return fail(exit, &e),
+    };
+    let named: Result<Vec<_>, String> = findings.into_iter().map(|f| f.difference(&template).map(|d| (f, d))).collect();
+    match named {
+        Ok(findings) => report(&findings, &entries, &head, args.entries),
+        Err(e) => fail(Exit::CannotRead, &format!("cannot name a difference: {e}")),
     }
 }
 
-fn report(findings: &[Finding], head: &str) -> Exit {
-    for f in findings {
-        println!("{:<9} {}: {}", f.state.word(), show(&f.path), f.detail);
+/// Every difference on its line, a listed one with its reason; then the entries that hold for none. A difference that
+/// is not listed decides the exit code before an entry that no longer holds.
+fn report(findings: &[(Finding, Difference)], entries: &[Entry], head: &str, print_entries: bool) -> Exit {
+    let holds = |e: &Entry, (f, d): &(Finding, Difference)| e.path == f.path && e.difference == *d;
+    let mut unlisted: Vec<&(Finding, Difference)> = Vec::new();
+    for found in findings {
+        let f = &found.0;
+        let entry = entries.iter().find(|e| holds(e, found));
+        let reason = entry.map_or(String::new(), |e| format!("; intended: {}", show(&e.reason)));
+        println!("{:<9} {}: {}{reason}", f.state.word(), show(&f.path), f.detail);
+        if entry.is_none() {
+            unlisted.push(found);
+        }
     }
-    if findings.is_empty() {
-        println!("no difference: every file shared with the template is as the template has it at {}", short(head));
-        Exit::Ok
-    } else {
-        println!("{} differ from the template at {}; nothing was changed", findings.len(), short(head));
-        Exit::Differs
+    let at = short(head);
+    match (findings.len(), findings.len() - unlisted.len()) {
+        (0, _) => println!("no difference: every file shared with the template is as the template has it at {at}"),
+        (n, 0) => println!("{n} differ from the template at {at}; nothing was changed"),
+        (n, listed) => println!("{n} differ from the template at {at}, {listed} of them intended; nothing was changed"),
+    }
+    if print_entries && !unlisted.is_empty() {
+        println!("to list a difference as intended, add its line to {} and write the reason after the last colon:", intended::FILE);
+        for (f, d) in &unlisted {
+            println!("{}: {d}: ", show(&f.path));
+        }
+    }
+    let mut stale = false;
+    // Off Unix, whether a file can be run is not compared, so an entry about it can't be judged.
+    for e in entries.iter().filter(|e| cfg!(unix) || e.difference.what != EXECUTABLE) {
+        if !findings.iter().any(|found| holds(e, found)) {
+            stale = true;
+            eprintln!("repo-upkeep: {}", e.stale(unlisted.iter().filter(|(f, _)| f.path == e.path).map(|(_, d)| d)));
+        }
+    }
+    match (unlisted.is_empty(), stale) {
+        (false, _) => Exit::Differs,
+        (true, true) => Exit::BadInput,
+        (true, false) => Exit::Ok,
     }
 }
 
@@ -644,6 +822,19 @@ fn tracked(files_now: &[File], releases: bool) -> Vec<Tracked> {
         out.extend(RELEASE.iter().map(|(from, to)| Tracked { from: (*from).to_string(), to: (*to).to_string(), shape: Shape::Filled }));
     }
     out
+}
+
+/// Whether a file can be run here, against the template's.
+fn compare_mode(root: &Path, path: &str, want: bool) -> Result<Option<Finding>, String> {
+    let word = |yes: bool| if yes { "yes" } else { "no" };
+    Ok(executable_here(root, path)?.filter(|&can_run| can_run != want).map(|can_run| Finding {
+        state: State::Differs,
+        path: path.to_string(),
+        detail: if want { "executable in the template, not here" } else { "executable here, not in the template" }.to_string(),
+        what: EXECUTABLE.to_string(),
+        here: word(can_run).into(),
+        template: word(want).into(),
+    }))
 }
 
 fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path) -> Result<Vec<Finding>, (Exit, String)> {
@@ -702,23 +893,17 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
                 (Some(_), Some(form)) => Then::Was(form),
             },
             base: base.unwrap_or_default(),
+            filled: &now_form.filled(&pinned),
         };
         let have = here(&t.to)?;
-        if let Some(found) = compare(&t.to, have.as_deref(), &versions) {
-            findings.push(found);
-            continue;
-        }
-        // As the template has it now: what it was filled in with, and whether it can be run.
-        if let Some(values) = have.as_deref().and_then(|have| now_form.values(have)) {
+        findings.extend(compare(&t.to, have.as_deref(), &versions));
+        let Some(have) = have else { continue };
+        // As the template has it now: what it was filled in with.
+        if let Some(values) = now_form.values(&have) {
             findings.extend(compare_values(&t.to, &values, &pinned, &mut notes));
         }
-        let can_run = executable_here(root, &t.to).map_err(|e| (Exit::BadInput, e))?;
-        if let Some(can_run) = can_run
-            && can_run != now_file.executable
-        {
-            let detail = if now_file.executable { "executable in the template, not here" } else { "executable here, not in the template" };
-            findings.push(Finding { state: State::Differs, path: t.to.clone(), detail: detail.to_string() });
-        }
+        // Also of a file whose content differs: an entry for the content must not hide it.
+        findings.extend(compare_mode(root, &t.to, now_file.executable).map_err(|e| (Exit::BadInput, e))?);
     }
     for note in notes {
         println!("note: {note}");
@@ -728,14 +913,24 @@ fn compare_all(template: &Template, head: &str, base: Option<&str>, root: &Path)
             let have_sums = here(TOOLS_SHA256)?.unwrap_or_default();
             findings.extend(compare_pins(&lf(&have), &lf(&have_sums), &text(&now, TOOLS_TXT)?, &text(&now, TOOLS_SHA256)?));
         }
-        None => findings.push(Finding { state: State::Missing, path: TOOLS_TXT.to_string(), detail: "the template has it".to_string() }),
+        None => findings.push(Finding {
+            state: State::Missing,
+            path: TOOLS_TXT.to_string(),
+            detail: "the template has it".to_string(),
+            what: "pins".to_string(),
+            here: "missing".into(),
+            template: "some".into(),
+        }),
     }
     for path in GONE {
-        if here(path)?.is_some() {
+        if let Some(have) = here(path)? {
             findings.push(Finding {
                 state: State::LeftOver,
                 path: path.to_string(),
                 detail: "the template's tools no longer have it".to_string(),
+                what: "content".to_string(),
+                here: Side::Content(held_to(&have)),
+                template: "none".into(),
             });
         }
     }
@@ -840,7 +1035,7 @@ mod tests {
     }
 
     fn versions<'a>(now: &'a Form, history: &[(&'a str, &'a Form)], then: Then<'a>) -> Versions<'a> {
-        Versions { now, history: history.to_vec(), then, base: "b0b0b0b0b0b0b0b0" }
+        Versions { now, history: history.to_vec(), then, base: "b0b0b0b0b0b0b0b0", filled: b"" }
     }
 
     #[test]
@@ -943,6 +1138,37 @@ mod tests {
         );
         let (_, notes) = check(&[("msrv", "1.10")], &Pinned { msrv: None, ..p });
         assert_eq!(notes, vec!["f: msrv not compared: the template's Cargo.toml has no rust-version"]);
+    }
+
+    #[test]
+    fn a_listed_files_template_side_moves_with_the_templates_pins() {
+        let sum = "1".repeat(64);
+        let p = Pinned {
+            tools: vec![("typos".into(), "1.53.0".into()), ("actionlint".into(), "1.7.12".into())],
+            sums: format!("{sum}  actionlint_1.7.12_linux_amd64.tar.gz\n"),
+            msrv: Some("1.100".into()),
+        };
+        let form = filled("{{tool:typos}} {{version:actionlint}} {{msrv}}\n{{actionlint-sha256}} {{bin}} {{tool:gone}} {{action:a/b}}\n");
+        let want = format!("typos@1.53.0 1.7.12 1.100\n{sum} {{{{bin}}}} {{{{tool:gone}}}} {{{{action:a/b}}}}\n");
+        assert_eq!(String::from_utf8(form.filled(&p)).unwrap(), want);
+    }
+
+    #[test]
+    fn a_listed_file_is_held_to_all_but_line_endings_and_action_pins() {
+        let old = format!("a\n  - uses: x/y{PIN} # v1.2\n    uses: x/z{PIN} # 3\n");
+        let new = format!("a\r\n  - uses: x/y@{} # v1.3.0\r\n    uses: x/z{PIN} # 4\r\n", "f".repeat(40));
+        assert_eq!(held_to(old.as_bytes()), held_to(new.as_bytes()));
+        for other in [
+            old.replace("x/y", "evil/y"),
+            old.replace(&format!("x/y{PIN} # v1.2"), "x/y@main"),
+            old.replace(" # v1.2", " # main"),
+            old.replace("  - uses", "- uses"),
+            old.replace("a\n", "a \n"),
+            old.replace("uses: x/y", "run: x/y"),
+        ] {
+            assert_ne!(held_to(old.as_bytes()), held_to(other.as_bytes()), "{other}");
+        }
+        assert_ne!(held_to(b"\xff"), held_to(b"\xfe"), "not UTF-8: every byte counts");
     }
 
     #[test]

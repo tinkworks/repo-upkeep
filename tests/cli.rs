@@ -1105,6 +1105,185 @@ mod template {
         assert!(out(&c.run()).contains("differs   CLAUDE.md: executable here, not in the template\n"));
     }
 
+    const LIST: &str = ".github/template-differences.txt";
+
+    /// The lines `--entries` prints for the differences not listed.
+    fn entries(c: &Case) -> Vec<String> {
+        let o = c.run_in(&c.tool, &["--entries"]);
+        let s = out(&o);
+        s.lines().skip_while(|l| !l.starts_with("to list a difference")).skip(1).map(str::to_string).collect()
+    }
+
+    fn list(c: &Case, lines: &[String]) {
+        fs::create_dir_all(c.tool.join(".github")).expect("mkdir");
+        fs::write(c.tool.join(LIST), lines.join("\n")).expect("write the list");
+    }
+
+    /// Like a library that others link: on an older Rust than the template, on purpose.
+    fn on_rust_1_99(name: &str) -> Case {
+        let c = in_step(name);
+        fs::write(c.tool.join("rust-toolchain.toml"), "[toolchain]\nchannel = \"1.99.1\"\n").expect("write");
+        fs::write(c.tool.join("clippy.toml"), "msrv = \"1.99\"\n").expect("write");
+        c
+    }
+
+    fn with_reason(entries: &[String]) -> Vec<String> {
+        entries.iter().map(|l| format!("{l}Others link it: stays on Rust 1.99")).collect()
+    }
+
+    /// Runs, and checks the exit code and that each text is in what was printed.
+    fn expect(c: &Case, code: i32, want: &[&str]) -> String {
+        let o = c.run();
+        let s = format!("{}{}", out(&o), err(&o));
+        assert_eq!(o.status.code(), Some(code), "{s}");
+        for w in want {
+            assert!(s.contains(w), "want {w}\n{s}");
+        }
+        s
+    }
+
+    #[test]
+    fn listed_differences_are_shown_and_exit_0() {
+        let c = on_rust_1_99("listed");
+        let s = expect(&c, 1, &["changed   rust-toolchain.toml", "older     clippy.toml: msrv 1.99; the template pins 1.100\n"]);
+        assert!(!s.contains("; intended: "), "{s}");
+        let lines = entries(&c);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("rust-toolchain.toml: content ") && lines[0].contains(", template "), "{lines:?}");
+        assert_eq!(lines[1], "clippy.toml: msrv 1.99, template 1.100: ");
+
+        // As printed, without a reason, a line is an error, not a listed difference.
+        list(&c, &lines);
+        let s = expect(&c, 3, &[LIST, "line 1: no reason why rust-toolchain.toml differs", "line 2: no reason why clippy.toml differs"]);
+        assert!(!s.contains("differ from the template"), "{s}");
+
+        // One of two: the other still decides.
+        let listed = with_reason(&lines);
+        list(&c, &listed[..1]);
+        expect(&c, 1, &["; intended: Others link it: stays on Rust 1.99\nolder", "2 differ from the template at", ", 1 of them intended"]);
+        assert_eq!(entries(&c), lines[1..], "only what is not listed yet");
+
+        list(&c, &listed);
+        let before = c.state();
+        let s = expect(&c, 0, &["changed   rust-toolchain.toml", "older     clippy.toml: msrv 1.99", ", 2 of them intended"]);
+        assert_eq!(s.matches("; intended: ").count(), 2, "{s}");
+        assert_eq!(entries(&c), Vec::<String>::new());
+        assert_eq!(c.state(), before);
+
+        // A shallow clone, as CI has, can't tell what changed since the copy was made; the entries hold there too.
+        commit(&c.tool, &[] as &[(&str, &str)], "Own Rust version");
+        git(&c.dir, &["clone", "-q", "--depth", "1", &format!("file://{}", c.tool.display()), "shallow"]);
+        let o = c.run_in(&c.dir.join("shallow"), &[]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("differs   rust-toolchain.toml"), "{}", out(&o));
+    }
+
+    #[test]
+    fn an_entry_holds_only_while_both_sides_stay() {
+        let c = on_rust_1_99("moved");
+        list(&c, &with_reason(&entries(&c)));
+        expect(&c, 0, &[]);
+        let toolchain = c.tool.join("rust-toolchain.toml");
+        let ours = fs::read_to_string(&toolchain).expect("read");
+
+        // This repository changes the file in another way.
+        fs::write(&toolchain, format!("{ours}profile = \"minimal\"\n")).expect("write");
+        let s = expect(&c, 1, &["line 1: rust-toolchain.toml: content ", "no longer holds: this repository now has "]);
+        assert!(!s.contains("the template now has"), "{s}");
+        // Whether it can be run is another difference than its content.
+        fs::write(&toolchain, &ours).expect("restore");
+        fs::set_permissions(&toolchain, fs::Permissions::from_mode(0o755)).expect("chmod");
+        expect(&c, 1, &["differs   rust-toolchain.toml: executable here, not in the template\n", ", 2 of them intended"]);
+        assert_eq!(entries(&c), ["rust-toolchain.toml: executable yes, template no: "]);
+        fs::set_permissions(&toolchain, fs::Permissions::from_mode(0o644)).expect("chmod");
+        // It is gone.
+        fs::remove_file(&toolchain).expect("rm");
+        expect(&c, 1, &["missing   rust-toolchain.toml", "no longer holds: this repository now has missing"]);
+        fs::write(&toolchain, &ours).expect("restore");
+        expect(&c, 0, &[]);
+
+        // The template moves on, in the file and in the pin.
+        let next = "[toolchain]\n# desktop # strip:desktop\nchannel = \"1.101.0\"\n";
+        commit(&c.template, &[("rust-toolchain.toml", next), ("Cargo.toml", "[workspace.package]\nrust-version = \"1.101\"\n")], "1.101");
+        let s = expect(
+            &c,
+            1,
+            &["line 1: rust-toolchain.toml", "line 2: clippy.toml: msrv 1.99, template 1.100 no longer holds: the template now has 1.101"],
+        );
+        assert!(!s.contains("this repository now has") && !s.contains("; intended: "), "{s}");
+    }
+
+    #[test]
+    fn an_entry_that_matches_no_difference_is_an_error() {
+        let c = on_rust_1_99("stale");
+        let mut lines = with_reason(&entries(&c));
+        lines.push("no/such.file: content 0123, template 4567: Never was".into());
+        list(&c, &lines);
+        expect(&c, 3, &["line 3: no/such.file", "there is no such difference", ", 2 of them intended"]);
+        // The repository takes the template's version, and the list stays behind.
+        lines.pop();
+        list(&c, &lines);
+        fs::write(c.tool.join("clippy.toml"), "msrv = \"1.100\"\n").expect("write");
+        expect(&c, 3, &["line 2: clippy.toml: msrv 1.99, template 1.100 no longer holds: there is no such difference"]);
+        commit(&c.tool, &scaffolded(&template_now()), "Take the template");
+        expect(&c, 3, &["no difference: every file", "line 1: rust-toolchain.toml"]);
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error() {
+        let c = on_rust_1_99("unreadable-list");
+        fs::create_dir_all(c.tool.join(LIST)).expect("a folder in its place");
+        expect(&c, 3, &["cannot read .github/template-differences.txt"]);
+        fs::remove_dir(c.tool.join(LIST)).expect("rmdir");
+        fs::write(c.tool.join(LIST), [0xff]).expect("write");
+        expect(&c, 3, &["not UTF-8"]);
+    }
+
+    #[test]
+    fn a_listed_workflow_takes_new_action_pins_but_not_the_templates_new_tools() {
+        let c = in_step("listed-ci");
+        let ci = c.tool.join(".github/workflows/ci.yml");
+        let own = format!("{}- run: make\n", fs::read_to_string(&ci).expect("read"));
+        fs::write(&ci, &own).expect("write");
+        list(&c, &with_reason(&entries(&c)));
+        expect(&c, 0, &[]);
+        fs::write(&ci, own.replace(&format!("actions/checkout@{PIN} # v4"), &format!("actions/checkout@{} # v5", "f".repeat(40))))
+            .expect("write");
+        expect(&c, 0, &[]);
+        fs::write(&ci, own.replace("actions/checkout@", "someone-else/checkout@")).expect("write");
+        expect(&c, 1, &["no longer holds: this repository now has"]);
+        fs::write(&ci, &own).expect("restore");
+        let bumped = tools("0.5.1").replace("cargo-nextest 0.9.152", "cargo-nextest 0.9.153");
+        commit(&c.template, &[("ci/tools.txt", bumped)], "nextest");
+        expect(&c, 1, &["line 1: .github/workflows/ci.yml", "no longer holds: the template now has"]);
+    }
+
+    #[test]
+    fn every_kind_of_difference_can_be_listed() {
+        let c = Case::new("every-kind");
+        let old =
+            [("CLAUDE.md", "Mine.\n"), ("scripts/bump-scope.py", "# old\n"), ("ci/tools.sha256", ""), ("clippy.toml", "msrv = \"1.99\"\n")];
+        commit(&c.tool, &old, "Own changes");
+        fs::write(c.tool.join("ci/tools.txt"), "lock-rules 0.2.0 -\nmine 1.0 -\n").expect("write");
+        fs::remove_file(c.tool.join(".shellcheckrc")).expect("rm");
+        fs::set_permissions(c.tool.join("CLAUDE.md"), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let lines = entries(&c);
+        for want in [
+            ".shellcheckrc: content missing, template ",
+            "CLAUDE.md: executable yes, template no: ",
+            "ci/tools.txt: lock-rules 0.2.0, template 0.5.1: ",
+            "ci/tools.txt: mine 1.0, template none: ",
+            "ci/tools.sha256: sums of mine 1.0 none, template none: ",
+            "scripts/bump-scope.py: content ",
+        ] {
+            assert!(lines.iter().any(|l| l.starts_with(want)), "want {want}\n{lines:#?}");
+        }
+        list(&c, &with_reason(&lines));
+        expect(&c, 0, &[&format!("{0} differ from the template at", lines.len()), &format!(", {} of them intended", lines.len())]);
+        fs::write(c.tool.join("ci/tools.txt"), "").expect("write");
+        assert!(entries(&c).contains(&"ci/tools.txt: pins none, template some: ".to_string()));
+    }
+
     #[test]
     fn a_checkout_with_crlf_line_endings_is_no_difference() {
         let c = in_step("crlf");
