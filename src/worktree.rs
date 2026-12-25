@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::Exit;
-use crate::git::{git, run as output, text};
+use crate::git::{git, run as output, text, top_level};
 use crate::labels::show;
 
 #[derive(clap::Subcommand)]
@@ -142,11 +142,26 @@ fn default_root(main: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// The root a folder was made under: the default one, or as near as its path tells, since `--root` is not recorded.
+fn root_of(main: &Path, dir: &Path) -> PathBuf {
+    let root = default_root(main);
+    if dir.starts_with(&root) { root } else { dir.parent().unwrap_or(dir).to_path_buf() }
+}
+
 /// Refuses a folder with changes that are not committed, untracked files included whatever the user's settings say.
 fn clean(dir: &Path) -> Result<(), Stop> {
+    let unreadable = |e: String| (Exit::BadInput, format!("cannot read the state of {}: {e}", path(dir)));
+    // A folder made again without its `.git` file is still listed, and from inside it git finds the repository above:
+    // the main checkout, if the root is in there.
+    let top = top_level(dir).map_err(unreadable)?;
+    let real = |d: &Path| d.canonicalize().map_err(|e| unreadable(e.to_string()));
+    if real(&top)? != real(dir)? {
+        let why = format!("{} is not a worktree any more: its `.git` file is gone; nothing was changed", path(dir));
+        return Err((Exit::BadInput, why));
+    }
     let mut cmd = git(dir);
     cmd.args(["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"]);
-    let changes = output(cmd).map_err(|e| (Exit::BadInput, format!("cannot read the state of {}: {e}", path(dir))))?;
+    let changes = output(cmd).map_err(unreadable)?;
     if changes.is_empty() {
         return Ok(());
     }
@@ -186,7 +201,7 @@ fn add(args: &Add) -> Result<(), Stop> {
     if repo.git(&["show-ref", "--verify", "--quiet", &full]).is_ok() {
         return Err((Exit::Refused, format!("the branch {branch} already exists; nothing was changed")));
     }
-    let dir = if let Some(old) = &args.reuse {
+    let (dir, root) = if let Some(old) = &args.reuse {
         let dir = repo.folder_of(old)?.dir.clone();
         clean(&dir)?;
         let commit = start(&repo, &args.base)?;
@@ -194,7 +209,8 @@ fn add(args: &Add) -> Result<(), Stop> {
         cmd.args(["checkout", "--quiet", "--no-track", "-b", branch, &commit, "--"]);
         output(cmd)
             .map_err(|e| (Exit::ApplyFailed, format!("could not switch {} to {branch}: {e}{}", path(&dir), left(branch, &commit))))?;
-        dir
+        let root = root_of(&repo.main.dir, &dir);
+        (dir, root)
     } else {
         let root = args.root.clone().unwrap_or_else(|| default_root(&repo.main.dir));
         let root = std::path::absolute(&root).map_err(|e| (Exit::NoAnswer, format!("cannot use --root {}: {e}", path(&root))))?;
@@ -206,11 +222,11 @@ fn add(args: &Add) -> Result<(), Stop> {
         cmd.args(["worktree", "add", "--quiet", "--no-track", "-b", branch, "--"]).arg(&dir).arg(&commit);
         output(cmd)
             .map_err(|e| (Exit::ApplyFailed, format!("could not make the worktree {}: {e}{}", path(&dir), left(branch, &commit))))?;
-        dir
+        (dir, root)
     };
     println!("worktree: {}", path(&dir));
     println!("branch: {branch} from {}", show(&args.base));
-    hints(&dir);
+    hints(&root);
     Ok(())
 }
 
@@ -246,7 +262,7 @@ fn free(repo: &Repo, dir: &Path) -> Result<(), Stop> {
 }
 
 /// What keeps the builds apart, and what makes the next one cheaper.
-fn hints(dir: &Path) {
+fn hints(root: &Path) {
     let set = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
         if set(name).is_some_and(|v| Path::new(&v).is_absolute()) {
@@ -257,7 +273,6 @@ fn hints(dir: &Path) {
         println!("hint: with sccache installed, export RUSTC_WRAPPER=sccache shares compiled dependencies across worktrees");
     }
     if cfg!(target_os = "macos") {
-        let root = dir.parent().unwrap_or(dir);
         println!("hint: add {} to System Settings > Spotlight > Search Privacy so it skips build output", path(root));
     }
 }
@@ -320,5 +335,12 @@ mod tests {
     #[test]
     fn the_default_root_is_beside_the_main_checkout() {
         assert_eq!(default_root(Path::new("/src/erk")), Path::new("/src/erk.worktrees"));
+    }
+
+    #[test]
+    fn the_root_of_a_folder_is_above_a_branch_with_a_slash() {
+        let root = |dir: &str| root_of(Path::new("/src/erk"), Path::new(dir));
+        assert_eq!(root("/src/erk.worktrees/work/8"), Path::new("/src/erk.worktrees"));
+        assert_eq!(root("/elsewhere/x"), Path::new("/elsewhere"));
     }
 }
