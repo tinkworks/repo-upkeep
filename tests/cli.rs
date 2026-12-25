@@ -1316,3 +1316,263 @@ mod template {
         assert!(out(&o).contains(&want), "want {want}\n{}", out(&o));
     }
 }
+
+/// `setup-machine` in a home folder of its own. The system's package tools, curl, rustup and cargo are fakes that log
+/// what they are asked; the archives, their sums, tar and install are real.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod setup_machine {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    const CPU: &str = std::env::consts::ARCH;
+
+    fn script(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().expect("a folder")).expect("create dir");
+        fs::write(path, format!("#!/bin/sh\n{text}")).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    fn sh(dir: &Path, command: &str) -> String {
+        let o = Command::new("sh").args(["-ec", command]).current_dir(dir).output().expect("run sh");
+        assert!(o.status.success(), "{command}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    struct Case {
+        dir: PathBuf,
+    }
+
+    impl Case {
+        /// A repository that pins cargo-binstall, nextest and shellcheck, whose low-disk mode is on.
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("setup-machine").join(name);
+            let _ = fs::remove_dir_all(&dir);
+            for sub in ["repo/ci", "home", "web", "tmp"] {
+                fs::create_dir_all(dir.join(sub)).expect("create dir");
+            }
+            let log = r#"echo "$(basename "$0") $*" >> "$FAKE_DIR/log"; "#;
+            let fake = |name: &str, body: &str| script(&dir.join("bin").join(name), &format!("{log}{body}\n"));
+            fake("id", "echo 0");
+            fake("dpkg-query", r#"cat "$FAKE_DIR/packages" 2>/dev/null; exit 1"#);
+            fake("apt-get", "");
+            fake("rustup", "");
+            fake("rustc", "echo rustc 9.9.9");
+            fake("cargo", r#"echo "jobs=${CARGO_BUILD_JOBS-unset}" >> "$FAKE_DIR/log"; case "$1" in "$FAKE_FAIL") exit 7 ;; esac"#);
+            // The file is the argument after -o, the address the last one.
+            fake(
+                "curl",
+                r#"while [ $# -gt 1 ]; do [ "$1" = -o ] && to=$2; shift; done; cp "$FAKE_DIR/web/$(basename "$1")" "$to" || exit 22"#,
+            );
+            let host = r#"case "$1" in
+status) echo "low-disk mode" ;;
+enabled) exit "$(cat "$FAKE_DIR/enabled")" ;;
+env) printf 'export T_LOW_DISK=1\nexport CARGO_BUILD_JOBS=2\n' ;;
+cargo-config) printf '[build]\njobs = 2\n' ;;
+esac"#;
+            script(&dir.join("repo/scripts/low-disk.sh"), &format!("{log}{host}\n"));
+            let c = Self { dir };
+            c.set("enabled", "1");
+            c.set("repo/rust-toolchain.toml", "[toolchain]\nchannel = \"9.9.9\"\n");
+            c.set("repo/ci/tools.txt", "cargo-binstall 9.9.1\ncargo-nextest 9.9.2\nshellcheck 9.9.3 -\ntla2tools 9.9.4 -\n");
+            script(&c.dir.join("web/cargo-binstall"), "echo 9.9.1\n");
+            script(&c.dir.join("web/shellcheck-v9.9.3/shellcheck"), "printf 'ShellCheck\\nversion: 9.9.3\\n'\n");
+            let binstall = format!("cargo-binstall-{CPU}-unknown-linux-musl.tgz");
+            let shellcheck = format!("shellcheck-v9.9.3.linux.{CPU}.tar.xz");
+            let web = c.dir.join("web");
+            // Its name says xz; tar goes by the contents, and the machine that runs the tests may have no xz.
+            sh(&web, &format!("tar -czf {binstall} cargo-binstall; tar -czf {shellcheck} shellcheck-v9.9.3"));
+            let sum = |file: &str| sh(&web, &format!("sha256sum {file}"))[..64].to_string();
+            let listed = format!("cargo-binstall-9.9.1-{CPU}-unknown-linux-musl.tgz");
+            c.set("repo/ci/tools.sha256", &format!("{}  {listed}\n{}  {shellcheck}\n", sum(&binstall), sum(&shellcheck)));
+            c
+        }
+
+        fn set(&self, file: &str, text: &str) {
+            fs::write(self.dir.join(file), text).expect("write fixture");
+        }
+
+        fn get(&self, file: &str) -> String {
+            fs::read_to_string(self.dir.join(file)).unwrap_or_default()
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            cmd.arg("setup-machine")
+                .arg("--dir")
+                .arg(self.dir.join("repo"))
+                .args(args)
+                .env("PATH", format!("{}:/usr/bin:/bin", self.dir.join("bin").display()))
+                .env("HOME", self.dir.join("home"))
+                .env("TMPDIR", self.dir.join("tmp"))
+                .env("FAKE_DIR", &self.dir)
+                .env_remove("CARGO_HOME")
+                .env_remove("CARGO_BUILD_JOBS");
+            cmd
+        }
+
+        fn run(&self, args: &[&str]) -> Output {
+            self.command(args).output().expect("run repo-upkeep")
+        }
+
+        /// The logged calls of one program.
+        fn calls(&self, program: &str) -> Vec<String> {
+            self.get("log").lines().filter_map(|l| l.strip_prefix(&format!("{program} "))).map(str::to_string).collect()
+        }
+    }
+
+    fn code(o: &Output, want: i32) {
+        assert_eq!(o.status.code(), Some(want), "{}{}", out(o), err(o));
+    }
+
+    fn out(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn err(o: &Output) -> String {
+        String::from_utf8_lossy(&o.stderr).into_owned()
+    }
+
+    #[test]
+    fn installs_the_pinned_versions_then_builds() {
+        let c = Case::new("installs");
+        c.set("packages", "git install ok installed\ncurl install ok installed\nunzip deinstall ok config-files\n");
+        let o = c.run(&["--test-features", "x/postgres"]);
+        code(&o, 0);
+        let apt = c.calls("apt-get");
+        assert_eq!(
+            apt[1..],
+            ["update -q", "install -y -q --no-install-recommends build-essential pkg-config ca-certificates xz-utils unzip python3"]
+        );
+        assert!(c.calls("rustup").iter().any(|l| l.starts_with("toolchain install 9.9.9 ")), "{}", c.get("log"));
+        let bin = c.dir.join("home/.cargo/bin");
+        assert_eq!(sh(&bin, "./cargo-binstall; ./shellcheck"), "9.9.1\nShellCheck\nversion: 9.9.3\n");
+        assert_eq!(
+            c.calls("cargo"),
+            [
+                "binstall -y --locked --disable-telemetry --log-level warn cargo-nextest@9.9.2",
+                "fetch --locked",
+                "check --workspace --all-targets --locked",
+                "nextest run --workspace --locked --no-run --features x/postgres",
+            ]
+        );
+        assert_eq!(c.calls("low-disk.sh"), ["status", "enabled", "preflight"]);
+        assert!(!c.dir.join("home/.cargo/config.toml").exists() && !c.dir.join("home/.profile").exists());
+        assert!(out(&o).contains("not installed by this command: tla2tools 9.9.4"), "{}", out(&o));
+        assert_eq!(fs::read_dir(c.dir.join("tmp")).expect("read tmp").count(), 0, "the scratch folder is left behind");
+    }
+
+    #[test]
+    fn a_second_run_downloads_nothing() {
+        let c = Case::new("second-run");
+        code(&c.run(&["--no-warm"]), 0);
+        assert_eq!(c.calls("curl").len(), 2);
+        code(&c.run(&["--no-warm"]), 0);
+        assert_eq!(c.calls("curl").len(), 2, "{}", c.get("log"));
+        assert!(!c.get("log").contains("fetch --locked"));
+    }
+
+    #[test]
+    fn a_wrong_sum_installs_nothing_and_the_other_steps_still_run() {
+        let c = Case::new("wrong-sum");
+        let sums = c.get("repo/ci/tools.sha256");
+        let (first, rest) = sums.split_once('\n').expect("two sums");
+        c.set("repo/ci/tools.sha256", &format!("{}{}\n{rest}", "0".repeat(64), &first[64..]));
+        let o = c.run(&[]);
+        code(&o, 5);
+        assert!(err(&o).contains("expected 0000"), "{}", err(&o));
+        assert!(err(&o).contains("failed: cargo-binstall."), "{}", err(&o));
+        assert!(!c.dir.join("home/.cargo/bin/cargo-binstall").exists());
+        assert!(c.dir.join("home/.cargo/bin/shellcheck").exists());
+    }
+
+    #[test]
+    fn a_build_that_fails_is_not_a_pass() {
+        let c = Case::new("build-fails");
+        let o = c.command(&[]).env("FAKE_FAIL", "check").output().expect("run repo-upkeep");
+        code(&o, 5);
+        assert!(err(&o).contains("failed: warm caches."), "{}", err(&o));
+    }
+
+    #[test]
+    fn low_disk_mode_is_kept_for_later_shells_and_used_for_the_build() {
+        let c = Case::new("low-disk");
+        c.set("enabled", "0");
+        c.set("home/.bashrc", "alias x=y");
+        code(&c.run(&[]), 0);
+        code(&c.run(&[]), 0);
+        assert_eq!(c.get("home/.bashrc"), "alias x=y\nexport T_LOW_DISK=1\n");
+        assert_eq!(c.get("home/.profile"), "export T_LOW_DISK=1\n");
+        assert!(c.get("home/.cargo/config.toml").ends_with("\n[build]\njobs = 2\n"));
+        assert!(c.get("log").contains("cargo fetch --locked\njobs=2\n"), "{}", c.get("log"));
+        assert!(c.calls("low-disk.sh").contains(&"prune".to_string()));
+    }
+
+    #[test]
+    fn low_disk_mode_takes_over_the_scripts_config_and_leaves_anyone_elses() {
+        let c = Case::new("config");
+        c.set("enabled", "0");
+        fs::create_dir_all(c.dir.join("home/.cargo")).expect("create dir");
+        c.set(
+            "home/.cargo/config.toml",
+            "# Written by scripts/cloud-env-setup.sh: low-disk mode (scripts/low-disk.sh).\n[build]\njobs = 9\n",
+        );
+        code(&c.run(&["--no-warm"]), 0);
+        assert!(!c.get("home/.cargo/config.toml").contains("jobs = 9"));
+        let own = "[net]\noffline = false\n";
+        c.set("home/.cargo/config.toml", own);
+        let o = c.run(&["--no-warm"]);
+        code(&o, 5);
+        assert_eq!(c.get("home/.cargo/config.toml"), own);
+        assert!(err(&o).contains("jobs = 2"), "{}", err(&o));
+        // Once they are added by hand, the run passes.
+        c.set("home/.cargo/config.toml", &format!("{own}[build]\njobs = 2\n"));
+        code(&c.run(&["--no-warm"]), 0);
+    }
+
+    #[test]
+    fn a_low_disk_command_that_breaks_is_not_read_as_off() {
+        let c = Case::new("low-disk-breaks");
+        c.set("enabled", "2");
+        let o = c.run(&["--no-warm"]);
+        code(&o, 5);
+        assert!(err(&o).contains("failed: low-disk mode."), "{}", err(&o));
+    }
+
+    #[test]
+    fn the_prefix_goes_to_ci_setup() {
+        let c = Case::new("prefix");
+        let o = c.run(&["--low-disk-prefix", "T_"]);
+        code(&o, 2);
+        assert_eq!(c.get("log"), "", "no ci-setup here, so nothing may run");
+        c.set("repo/ci/tools.txt", &format!("{}ci-setup 9.9.5 -\n", c.get("repo/ci/tools.txt")));
+        script(&c.dir.join("repo/scripts/ci/ci-setup.sh"), "echo \"ci-setup $*\" >> \"$FAKE_DIR/log\"; [ \"$4\" != enabled ]\n");
+        code(&c.run(&["--no-warm", "--low-disk-prefix", "T_"]), 0);
+        assert_eq!(c.calls("ci-setup"), ["host --prefix T_ status", "host --prefix T_ enabled"]);
+    }
+
+    #[test]
+    fn plan_runs_nothing() {
+        let c = Case::new("plan");
+        let o = c.run(&["--plan", "--desktop"]);
+        code(&o, 0);
+        for want in ["libwayland-dev", "rust 9.9.9", "cargo-binstall 9.9.1", "cargo-nextest 9.9.2 (cargo binstall)", "shellcheck 9.9.3"] {
+            assert!(out(&o).contains(want), "{want}: {}", out(&o));
+        }
+        assert_eq!(c.get("log"), "");
+        assert_eq!(fs::read_dir(c.dir.join("home")).expect("read home").count(), 0);
+    }
+
+    #[test]
+    fn a_missing_file_or_sum_stops_before_anything_changes() {
+        let c = Case::new("bad-input");
+        c.set("repo/ci/tools.sha256", "");
+        let o = c.run(&[]);
+        code(&o, 3);
+        assert!(err(&o).contains("no SHA-256 for cargo-binstall-9.9.1") && err(&o).contains("nothing was changed"), "{}", err(&o));
+        fs::remove_file(c.dir.join("repo/ci/tools.txt")).expect("remove tools.txt");
+        code(&c.run(&["--plan"]), 3);
+        assert_eq!(c.get("log"), "");
+    }
+}

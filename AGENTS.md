@@ -46,6 +46,7 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 - `src/github.rs`: the only place that talks to the GitHub API, by running `gh api --include` as a child; it pauses
   one second between writes and waits out a rate limit, its waits going through a sleeper that tests replace. A debug
   build given `REPO_UPKEEP_TEST_WAITS` (a file) writes the waits there instead of waiting; `tests/cli.rs` uses it.
+- `src/machine.rs`: `setup-machine`: reads the pins, then installs step by step, running the system's own tools as children.
 - `src/template.rs`: `template status`: which files the template's `scaffold.py` and `releases.py` give a tool, and how
   each is compared. Mirrors those scripts; a change there is copied here.
 - `src/intended.rs`: the list of intended differences (`.github/template-differences.txt`): reads it, and says why an
@@ -66,7 +67,8 @@ tinkworks/rust-build#310. One subcommand at a time, smallest first:
 3. `template`: `status`, then `update`. Tested on a repository that has drifted. `status` is built for tools made by
    the new-tool skill (`src/template.rs`, `src/git.rs`). Left: whole copies that record `.template.toml`, `--json`,
    then `update`.
-4. `setup-machine`: the five versions of `cloud-env-setup.sh` as one. List what differs between them first.
+4. `setup-machine`: built (`src/machine.rs`). Left: a release that a fresh machine can download, then switch each copy of
+   `cloud-env-setup.sh` (item 6).
 5. `cross-lint`, with its stand-in C compiler.
 6. Each subcommand is done when the script is gone from the template and every copy has an issue or a pull request.
 
