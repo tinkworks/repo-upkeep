@@ -2,7 +2,7 @@
 
 Keeps a repository and the machines it runs on in shape: template updates, labels, worktrees, machine setup.
 
-**Status:** `labels`, `template status` and `setup-machine` work. Everything else is planned in [AGENTS.md](AGENTS.md); without a
+**Status:** `labels`, `template status`, `setup-machine` and `worktree` work. Everything else is planned in [AGENTS.md](AGENTS.md); without a
 subcommand the command exits with 2 and says nothing was done.
 
 ## What it will answer
@@ -13,7 +13,7 @@ that does what those scripts do:
 - take the template's newer changes, and say which ones a repository hasn't taken;
 - create or update a repository's labels from a file (`labels`, built);
 - set up a fresh Linux machine to build and test (`setup-machine`, built);
-- make one working folder per branch, each with its own build output;
+- make one working folder per branch, each with its own build output (`worktree`, built);
 - lint for another platform from any machine.
 
 It looks after a repository and the machines it runs on. Deciding what CI runs is ci-verdict's work, checking written
@@ -185,17 +185,42 @@ After that a step that fails doesn't stop the next one, and the exit code is 5 w
 that must go on regardless adds `|| true`. Running it again skips what is in place. `--plan` prints the versions, on any
 system, and runs nothing.
 
+## Worktrees
+
+```bash
+repo-upkeep worktree add <branch> [--base REV] [--root DIR]
+repo-upkeep worktree add <branch> --reuse <old-branch> [--base REV]
+repo-upkeep worktree remove <branch>
+```
+
+`add` makes the new branch and a folder for it, `<main checkout>.worktrees/<branch>`, so each branch builds into its own
+`target/`. `--root` puts the folder somewhere else. The branch starts from `origin/main`, or from `--base`; a base
+`origin/NAME` is fetched first, and a failed fetch is an error. `--base HEAD` is the commit of the folder the command
+runs in. The branch doesn't track its base. A branch or a folder that exists already is refused, and so is a folder
+inside another linked worktree. If `CARGO_TARGET_DIR` is set to one place for all, `add` warns that the builds are not
+apart.
+
+`--reuse` switches the folder of a finished branch to the new one instead, so the next build is warm. The folder keeps
+its path, and the old branch is kept.
+
+`remove` removes the folder that has the branch checked out, whatever the folder is called, with its build output. The
+branch and its commits are kept. Files that git ignores go with the folder, a `.env` too.
+
+`--reuse` and `remove` refuse a folder with uncommitted changes or untracked files, and the main checkout; `remove` also
+refuses a locked one. Nothing is forced. Both name the branch, where `scripts/worktree.sh --reuse` named the folder.
+
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
-| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `setup-machine`, every step passed, or `--plan` was printed; for `template status`, no difference, or every one is listed as intended |
+| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `setup-machine`, every step passed, or `--plan` was printed; for `template status`, no difference, or every one is listed as intended; for `worktree`, the folder is made or removed |
 | 1 | `labels` or `template status` found differences and changed nothing; for `template status`, at least one is not listed as intended |
-| 2 | No answer: no subcommand, or a wrong command line; for `setup-machine`, not Linux on x86_64 or aarch64, or no `HOME` |
-| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none |
-| 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named |
-| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it |
+| 2 | No answer: no subcommand, or a wrong command line; for `setup-machine`, not Linux on x86_64 or aarch64, or no `HOME`; for `worktree add`, a name that can't be a branch |
+| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none; for `worktree`, not in a git repository, no folder has the branch, or the base is no commit |
+| 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named; for `worktree add`, the base could not be fetched |
+| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it. For `worktree`, git failed while making, switching or removing the folder; the message says if a new branch was left behind |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
+| 7 | `worktree` refused and changed nothing: the branch or the folder exists, the folder would be inside another worktree, has uncommitted changes or is locked, or it is the main checkout |
 
 ## License
 

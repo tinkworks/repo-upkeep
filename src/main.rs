@@ -7,6 +7,7 @@ mod labels;
 mod machine;
 mod template;
 mod unicode;
+mod worktree;
 
 use std::process::ExitCode;
 
@@ -21,7 +22,7 @@ pub(crate) enum Exit {
     Differs = 1,
     /// No answer: no subcommand was given, the command line is wrong, or this machine can't be set up.
     NoAnswer = 2,
-    /// An input file is missing, unreadable, empty or broken.
+    /// An input file is missing, unreadable, empty or broken, or nothing matches what was named.
     BadInput = 3,
     /// GitHub or the template could not be read, or the repository could not be named.
     CannotRead = 4,
@@ -29,6 +30,8 @@ pub(crate) enum Exit {
     ApplyFailed = 5,
     /// The changes were made, and GitHub still differs when read again.
     StillDiffers = 6,
+    /// The change could lose work or take what is in use, so nothing was changed.
+    Refused = 7,
 }
 
 impl From<Exit> for ExitCode {
@@ -57,6 +60,9 @@ enum Command {
     ///
     /// Safe to run again: what is in place is left as it is.
     SetupMachine(machine::Args),
+    /// Make or remove the folder of a branch, each with its own build output.
+    #[command(subcommand)]
+    Worktree(worktree::Command),
 }
 
 fn main() -> ExitCode {
@@ -64,6 +70,7 @@ fn main() -> ExitCode {
         Some(Command::Labels(args)) => labels::run(&args).into(),
         Some(Command::Template(command)) => template::run(&command).into(),
         Some(Command::SetupMachine(args)) => machine::run_command(&args).into(),
+        Some(Command::Worktree(command)) => worktree::run(&command).into(),
         None => {
             eprintln!("repo-upkeep: no subcommand given, so nothing was done (try --help)");
             Exit::NoAnswer.into()

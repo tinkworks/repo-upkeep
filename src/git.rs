@@ -1,6 +1,6 @@
 //! Runs `git`: reads the repository being checked, and fetches the template into a scratch folder.
 //!
-//! The repository is only read: no command here writes to it, and `GIT_OPTIONAL_LOCKS=0` keeps git from refreshing its
+//! The repository is only read: no command here writes to it (`worktree.rs` does, through `git` and `run`), and `GIT_OPTIONAL_LOCKS=0` keeps git from refreshing its
 //! index. The template is cloned without file contents (`--filter=blob:none`), and the few files needed are fetched in
 //! one batch, so the work grows with those files, not with the template.
 
@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::labels::show;
@@ -17,7 +17,7 @@ use crate::labels::show;
 const BATCH: usize = 500;
 
 /// `git` with an environment that cannot point it at another repository, prompt for a password or take a lock.
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(dir)
@@ -25,6 +25,7 @@ fn git(dir: &Path) -> Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_OBJECT_DIRECTORY")
@@ -33,8 +34,12 @@ fn git(dir: &Path) -> Command {
     cmd
 }
 
-fn run(mut cmd: Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+pub(crate) fn run(mut cmd: Command) -> Result<String, String> {
+    text(cmd.output().map_err(|e| format!("cannot run git: {e}"))?)
+}
+
+/// What a finished `git` printed, or why it failed.
+pub(crate) fn text(out: Output) -> Result<String, String> {
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.trim();
