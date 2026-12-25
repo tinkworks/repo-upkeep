@@ -4,6 +4,7 @@ mod git;
 mod github;
 mod intended;
 mod labels;
+mod machine;
 mod template;
 mod unicode;
 mod worktree;
@@ -19,7 +20,7 @@ pub(crate) enum Exit {
     Ok = 0,
     /// A check found differences and changed nothing.
     Differs = 1,
-    /// No answer: no subcommand was given, or the command line is wrong.
+    /// No answer: no subcommand was given, the command line is wrong, or this machine can't be set up.
     NoAnswer = 2,
     /// An input file is missing, unreadable, empty or broken, or nothing matches what was named.
     BadInput = 3,
@@ -55,6 +56,10 @@ enum Command {
     /// Compare a repository with the template it was made from.
     #[command(subcommand)]
     Template(template::Command),
+    /// Set up a fresh Linux machine to build and test a repository, at the versions the repository pins.
+    ///
+    /// Safe to run again: what is in place is left as it is.
+    SetupMachine(machine::Args),
     /// Make or remove the folder of a branch, each with its own build output.
     #[command(subcommand)]
     Worktree(worktree::Command),
@@ -64,6 +69,7 @@ fn main() -> ExitCode {
     match Cli::parse().command {
         Some(Command::Labels(args)) => labels::run(&args).into(),
         Some(Command::Template(command)) => template::run(&command).into(),
+        Some(Command::SetupMachine(args)) => machine::run_command(&args).into(),
         Some(Command::Worktree(command)) => worktree::run(&command).into(),
         None => {
             eprintln!("repo-upkeep: no subcommand given, so nothing was done (try --help)");

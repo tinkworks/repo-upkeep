@@ -86,13 +86,17 @@ pub(crate) struct Scratch(PathBuf);
 impl Scratch {
     #[expect(
         clippy::disallowed_methods,
-        reason = "the template's clone needs a scratch folder; tests set TMPDIR under CARGO_TARGET_TMPDIR"
+        reason = "a clone or a download needs a scratch folder; tests set TMPDIR under CARGO_TARGET_TMPDIR"
     )]
     pub(crate) fn new() -> Result<Self, String> {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
         let dir = std::env::temp_dir().join(format!("repo-upkeep-{}-{nanos}", std::process::id()));
         fs::create_dir(&dir).map_err(|e| format!("cannot make a scratch folder {}: {e}", dir.display()))?;
         Ok(Self(dir))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
     }
 }
 
