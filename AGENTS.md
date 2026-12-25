@@ -13,7 +13,8 @@ Keeps a repository and the machines it runs on in shape: template updates, label
   of every crate (`deny.toml`).
 - No `unsafe`.
 - Unit tests live in the module. `tests/cli.rs` runs the built binary. Tests write only under
-  `CARGO_TARGET_TMPDIR`.
+  `CARGO_TARGET_TMPDIR`. In `tests/cli.rs`, `command` and `repo_upkeep` start every program: they keep git from
+  climbing into a checkout around `target/`.
 - A number in the README names the machine, the date and the command that reproduces it.
 
 ## Validate
