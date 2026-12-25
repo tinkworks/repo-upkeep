@@ -1,17 +1,48 @@
 //! Runs the built binary the way CI does.
 
+use std::fs;
+use std::path::Path;
 use std::process::Command;
+
+/// Where every test here starts a program. `target/` may sit inside a checkout (CI's does) or outside any
+/// (`CARGO_TARGET_DIR`): git, run by the test or by what it starts, must not climb out of the scratch folders into it.
+fn command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env("GIT_CEILING_DIRECTORIES", env!("CARGO_TARGET_TMPDIR"));
+    cmd
+}
+
+/// The built binary.
+fn repo_upkeep() -> Command {
+    command(env!("CARGO_BIN_EXE_repo-upkeep"))
+}
+
+#[test]
+fn git_does_not_climb_out_of_a_scratch_folder() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ceiling");
+    fs::create_dir_all(&dir).expect("mkdir");
+    let out = command("git").args(["rev-parse", "--show-toplevel"]).current_dir(&dir).output().expect("git");
+    assert!(!out.status.success(), "found {}", String::from_utf8_lossy(&out.stdout));
+}
+
+/// With `target/` outside a checkout, a test that forgets the ceiling passes here and fails in CI: this fails in both.
+#[test]
+fn every_program_is_started_through_command() {
+    let starts = concat!("Command::", "new(");
+    let lines: Vec<_> = include_str!("cli.rs").lines().filter(|l| l.contains(starts)).map(str::trim).collect();
+    assert_eq!(lines, [format!("let mut cmd = {starts}program);")], "use crate::command or crate::repo_upkeep");
+}
 
 #[test]
 fn prints_its_version() {
-    let out = Command::new(env!("CARGO_BIN_EXE_repo-upkeep")).arg("--version").output().expect("run repo-upkeep");
+    let out = repo_upkeep().arg("--version").output().expect("run repo-upkeep");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), concat!("repo-upkeep ", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
 fn doing_nothing_is_not_a_pass() {
-    let out = Command::new(env!("CARGO_BIN_EXE_repo-upkeep")).output().expect("run repo-upkeep");
+    let out = repo_upkeep().output().expect("run repo-upkeep");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("nothing was done"));
 }
@@ -21,7 +52,7 @@ mod labels {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::Output;
 
     /// Answers as `gh api --include` does: a status line and headers, then the body. Serves `page-N` as `gh --jq` would
     /// print it (`after-page-N`, if there is one, on every read of page N after the first), fails a read of page N if
@@ -111,7 +142,7 @@ exit 0
         }
 
         fn run(&self, args: &[&str]) -> Output {
-            Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+            crate::repo_upkeep()
                 .arg("labels")
                 .args(if args.contains(&"--repo") { &[][..] } else { &["--repo", "o/r"][..] })
                 .arg("--file")
@@ -170,7 +201,7 @@ exit 0
     fn every_gh_call_names_github_com_whatever_the_environment_says() {
         let f = Fake::new("host");
         f.set("page-1", "bug\td73a4a\tSomething is broken\n");
-        let o = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+        let o = crate::repo_upkeep()
             .args(["labels", "--repo", "o/r", "--apply", "--file"])
             .arg(f.dir.join("labels.tsv"))
             .env("PATH", f.dir.join("bin"))
@@ -202,10 +233,10 @@ exit 0
         let f = Fake::new("evil-remote");
         let work = f.dir.join("work");
         fs::create_dir_all(&work).expect("mkdir");
-        let git = |args: &[&str]| assert!(Command::new("git").args(args).current_dir(&work).status().expect("git").success());
+        let git = |args: &[&str]| assert!(crate::command("git").args(args).current_dir(&work).status().expect("git").success());
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://other.example/x@github.com/o/r"]);
-        let o = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+        let o = crate::repo_upkeep()
             .args(["labels", "--file"])
             .arg(f.dir.join("labels.tsv"))
             .current_dir(&work)
@@ -323,7 +354,7 @@ exit 0
         let f = Fake::new("export");
         f.set("page-1", ALL_THREE);
         let export = || {
-            Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+            crate::repo_upkeep()
                 .args(["labels", "--repo", "o/r", "--export"])
                 .env("PATH", f.dir.join("bin"))
                 .env("FAKE_DIR", &f.dir)
@@ -844,11 +875,11 @@ exit 0
         let work = f.dir.join("work");
         fs::create_dir_all(&work).expect("mkdir");
         let git = |args: &[&str]| {
-            assert!(Command::new("git").args(args).current_dir(&work).status().expect("git").success());
+            assert!(crate::command("git").args(args).current_dir(&work).status().expect("git").success());
         };
         git(&["init", "-q"]);
         git(&["remote", "add", "origin", "https://user:token@github.com/tinkworks/example.git"]);
-        let o = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+        let o = crate::repo_upkeep()
             .args(["labels", "--file"])
             .arg(f.dir.join("labels.tsv"))
             .current_dir(&work)
@@ -868,7 +899,7 @@ mod template {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output};
+    use std::process::Output;
 
     const SUM: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const ACTIONLINT_SUM: &str = "1111111111111111111111111111111111111111111111111111111111111111";
@@ -880,7 +911,7 @@ mod template {
                       - run: echo \"{{actionlint-sha256}}  actionlint.tar.gz\" | sha256sum --check\n";
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::command("git")
             .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
             .args(["-c", "init.defaultBranch=main"])
             .args(args)
@@ -1015,18 +1046,12 @@ mod template {
         }
 
         fn run_in(&self, dir: &Path, args: &[&str]) -> Output {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            let mut cmd = crate::repo_upkeep();
             cmd.args(["template", "status"]);
             if !args.contains(&"--template") {
                 cmd.arg("--template").arg(&self.template);
             }
-            // The scratch folder may sit inside a checkout (CI's target/ does): git must not climb out into it.
-            cmd.args(args)
-                .current_dir(dir)
-                .env("TMPDIR", self.dir.join("tmp"))
-                .env("GIT_CEILING_DIRECTORIES", &self.dir)
-                .output()
-                .expect("run repo-upkeep")
+            cmd.args(args).current_dir(dir).env("TMPDIR", self.dir.join("tmp")).output().expect("run repo-upkeep")
         }
 
         fn run(&self) -> Output {
@@ -1479,7 +1504,7 @@ mod setup_machine {
     }
 
     fn sh(dir: &Path, command: &str) -> String {
-        let o = Command::new("sh").args(["-ec", command]).current_dir(dir).output().expect("run sh");
+        let o = crate::command("sh").args(["-ec", command]).current_dir(dir).output().expect("run sh");
         assert!(o.status.success(), "{command}: {}", String::from_utf8_lossy(&o.stderr));
         String::from_utf8_lossy(&o.stdout).into_owned()
     }
@@ -1542,7 +1567,7 @@ esac"#;
         }
 
         fn command(&self, args: &[&str]) -> Command {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            let mut cmd = crate::repo_upkeep();
             cmd.arg("setup-machine")
                 .arg("--dir")
                 .arg(self.dir.join("repo"))
@@ -1733,7 +1758,7 @@ mod worktree {
     use std::process::{Command, Output};
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::command("git")
             .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
             .args(["-c", "init.defaultBranch=main"])
             .args(args)
@@ -1777,7 +1802,7 @@ mod worktree {
         }
 
         fn command(&self, args: &[&str]) -> Command {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            let mut cmd = crate::repo_upkeep();
             cmd.arg("worktree").args(args).current_dir(self.tool()).env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET_DIR");
             cmd
         }
@@ -1864,7 +1889,7 @@ mod worktree {
         let c = Case::new("outside");
         for args in [["add", "x"], ["remove", "x"]] {
             let mut cmd = c.command(&args);
-            cmd.current_dir(&c.dir).env("GIT_CEILING_DIRECTORIES", c.dir.parent().expect("parent"));
+            cmd.current_dir(&c.dir);
             let said = exits(3, &cmd.output().expect("run"));
             assert!(said.contains("not a git repository"), "{said}");
         }
