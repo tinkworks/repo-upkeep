@@ -1776,6 +1776,9 @@ mod worktree {
         let dir = c.folder("work/8");
         assert!(said.contains(&format!("worktree: {}\n", dir.display())), "{said}");
         assert!(!said.contains("warning"), "{said}");
+        if cfg!(target_os = "macos") {
+            assert!(said.contains(&format!("hint: add {} to System Settings", c.dir.join("tool.worktrees").display())), "{said}");
+        }
         assert_eq!(git(&dir, &["branch", "--show-current"]), "work/8");
         assert_eq!(git(&dir, &["rev-parse", "HEAD"]), c.head());
         assert_eq!(git(&dir, &["for-each-ref", "--format=%(upstream)", "refs/heads/work/8"]), "", "tracks its base");
@@ -1951,6 +1954,22 @@ mod worktree {
             c.refused(7, &["add", "x", "--root", root], "inside the worktree");
         }
         c.run(0, &["add", "x", "--root", "inside-main"]);
+    }
+
+    #[test]
+    fn a_folder_that_lost_its_git_file_never_stands_for_the_main_checkout() {
+        let c = Case::new("lost-git-file");
+        c.run(0, &["add", "old", "--root", "trees"]);
+        let dir = c.tool().join("trees/old");
+        // Deleted by hand, then made again by a build. From here git finds the main checkout, which is clean.
+        fs::remove_dir_all(&dir).expect("rm");
+        fs::create_dir_all(dir.join("target")).expect("mkdir");
+        fs::write(dir.join("target/warm"), "").expect("write");
+        assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+        c.refused(3, &["add", "new", "--reuse", "old"], "is not a worktree any more");
+        c.refused(3, &["remove", "old"], "is not a worktree any more");
+        assert_eq!(git(&c.tool(), &["branch", "--show-current"]), "main");
+        assert!(dir.join("target/warm").exists());
     }
 
     #[test]
