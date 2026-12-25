@@ -40,7 +40,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
 
 - `src/main.rs`: the command line and the exit codes (the README table lists them). It must never exit with 0
   without having done something.
-- `src/labels.rs`: `labels`: reads `.github/labels.tsv`, plans, applies, reads again.
+- `src/labels.rs`: `labels`: reads `.github/labels.tsv`, plans, applies, reads again. `--export` prints GitHub's labels as that file.
+- `.github/workflows/labels.yml`: compares this repository's labels with the file, and applies it, only on `main`.
 - `src/unicode.rs`: which characters do not show (Unicode 18.0 data): what `show` escapes and a label name may not
   hold. A newer Unicode version is copied in from its `PropList.txt`, `DerivedCoreProperties.txt` and `emoji-data.txt`.
 - `src/github.rs`: the only place that talks to the GitHub API, by running `gh api --include` as a child; it pauses

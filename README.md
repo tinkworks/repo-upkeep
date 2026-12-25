@@ -28,7 +28,8 @@ cargo build --release
 ## Labels
 
 ```bash
-repo-upkeep labels [--repo OWNER/NAME] [--file .github/labels.tsv] [--apply]
+repo-upkeep labels [--repo OWNER/NAME] [--file .github/labels.tsv] [--apply | --strict]
+repo-upkeep labels [--repo OWNER/NAME] --export > .github/labels.tsv
 ```
 
 Compares the file (name, color, description and, if it had others, its earlier names per line, separated by tabs) with the labels of a GitHub repository.
@@ -38,6 +39,17 @@ anything is changed; without `--repo` it is the `origin` remote, which must be o
 may hold only letters, digits, `.`, `_`, `-` and an optional `:password`; any other host is refused). Lines starting with `#` are comments. A label whose name starts with `#` or `"`
 is written in double quotes, `"` inside doubled (`"#1 priority"`); a `#` line that looks like a label (a color in its
 second field) is an error, not a comment.
+
+`--strict` also counts a label that is only on GitHub as a difference (exit code 1), for a check that the file lists every
+label. It changes nothing and can't be used with `--apply`.
+
+`--export` prints GitHub's labels as a new file, sorted by name, and compares nothing: it is how a repository gets its
+first `labels.tsv`. Only the file goes to stdout. A label the file can't hold (a name with a character that does not show, a
+control character in a description) is an error with exit code 3, as is a repository without labels, and nothing is printed.
+
+In this repository `.github/workflows/labels.yml` keeps the two the same. It checks with `--strict`, reading only, every day
+and on a pull request that changes the file. There a difference is a warning, since the file is applied after the merge; the
+daily check fails. `--apply` runs only on `main`: when the file changes there, or by hand. It never runs from a pull request.
 
 To rename a label, change its name in the file and write the old one in the fourth field, `aliases`:
 
@@ -228,10 +240,10 @@ refuses a locked one. Nothing is forced. Both name the branch, where `scripts/wo
 
 | Code | Means |
 | --- | --- |
-| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `setup-machine`, every step passed, or `--plan` was printed; for `template status`, no difference, or every one is listed as intended; for `worktree`, the folder is made or removed |
-| 1 | `labels` or `template status` found differences and changed nothing; for `template status`, at least one is not listed as intended |
+| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again), or `--export` printed them; for `setup-machine`, every step passed, or `--plan` was printed; for `template status`, no difference, or every one is listed as intended; for `worktree`, the folder is made or removed |
+| 1 | `labels` or `template status` found differences and changed nothing (with `labels --strict`, also a label that is only on GitHub); for `template status`, at least one is not listed as intended |
 | 2 | No answer: no subcommand, or a wrong command line; for `setup-machine`, not Linux on x86_64 or aarch64, or no `HOME`; for `worktree add`, a name that can't be a branch |
-| 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none; for `worktree`, not in a git repository, no folder has the branch, its folder has lost its `.git` file, or the base is no commit |
+| 3 | An input file is missing, unreadable, empty or broken; for `labels --export`, GitHub has no label, or one the file can't hold; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none; for `worktree`, not in a git repository, no folder has the branch, its folder has lost its `.git` file, or the base is no commit |
 | 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named; for `worktree add`, the base could not be fetched |
 | 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it. For `worktree`, git failed while making, switching or removing the folder; the message says if a new branch was left behind |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |

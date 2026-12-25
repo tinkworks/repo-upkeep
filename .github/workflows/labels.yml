@@ -1,0 +1,71 @@
+name: Labels
+
+# Keeps this repository's labels and .github/labels.tsv the same (README, "Labels"). `check` only reads, with the
+# default token, and also runs on pull requests. `apply` writes, and only on main: when the file changes there, or
+# by hand (gh workflow run labels.yml -f apply=true). It never deletes a label.
+on:
+  pull_request:
+    paths: [.github/labels.tsv, .github/workflows/labels.yml]
+  push:
+    branches: [main]
+    paths: [.github/labels.tsv]
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Create and change labels as the file says (main only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    if: github.event_name != 'push' && !inputs.apply
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - run: cargo build --locked --profile ci
+      # A pull request that changes the file differs from GitHub until it is merged and applied, so there a
+      # difference (exit code 1) is a warning. A broken file or a failed read fails everywhere.
+      - name: Compare the labels with the file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          code=0
+          target/ci/repo-upkeep labels --repo "$REPO" --strict || code=$?
+          if [[ "$code" == 1 && "$EVENT" == pull_request ]]; then
+            echo "::warning file=.github/labels.tsv::GitHub's labels differ from this file; the log lists how"
+            exit 0
+          fi
+          exit "$code"
+
+  apply:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.apply))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Two runs never write at the same time; the one that waits applies the newer file.
+    concurrency:
+      group: labels-apply
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write # create and change labels
+    steps:
+      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - run: cargo build --locked --profile ci
+      - name: Apply the file
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: target/ci/repo-upkeep labels --repo "$REPO" --apply

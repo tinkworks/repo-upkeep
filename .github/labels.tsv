@@ -1,13 +1,54 @@
-# Labels this repository has: name, color (hex, no #), description; tab-separated, sorted by name.
-# `repo-upkeep labels` compares them with GitHub and, with --apply, creates or changes them (never deletes or renames a label).
-# The template defines them; a bump is made there and copied out.
+# Labels this repository has: name, color (hex, no #), description, earlier names; tab-separated, sorted by name.
+# Made once from the labels on GitHub (`repo-upkeep labels --export`), with the template's triage labels added. The
+# Labels workflow applies it when it changes on main, and fails when GitHub and this file disagree. Nothing is deleted.
+# Labels that bots make (dependencies, github_actions, cloud-*) are listed too, so that a new one is noticed.
+area:labels	c5def5	repo-upkeep labels
+area:machine	c5def5	Machine setup, worktrees and cross-lint
+area:release	c5def5	Releases, 1.0 and distribution
+area:template	c5def5	Parts kept from the rust-build template
 blocked	b60205	Waits on other work (see blocked-by); do not dispatch
 breaking-change	d93f0b	Intended breaking API change: the CI semver job skips its check
 bug	d73a4a	Something isn't working
+ci	1d76db	GitHub Actions, runners, build and release
+cloud-dispatch	ededed	waaagh traveling mode
+cloud-dispatched	ededed	waaagh traveling mode
+cloud-ready	ededed	waaagh traveling mode
+cloud-repair	ededed	waaagh traveling mode
+cloud-repairing	ededed	waaagh traveling mode
+cloud-review	ededed	waaagh traveling mode
+cloud-reviewing	ededed	waaagh traveling mode
+cloud-tick	ededed	waaagh traveling mode
+cloud-triage	ededed	waaagh traveling mode
+cloud-triaging	ededed	waaagh traveling mode
+cross-repo	7057ff	Needs work in another tinkworks repository (see blocked-by)
+decided	0e8a16	The owner decided; the decision is recorded in the issue
+dependencies	0366d6	Pull requests that update a dependency file
+documentation	0075ca	Improvements or additions to documentation
+duplicate	cfd3d7	This issue or pull request already exists
 enhancement	a2eeef	New feature or request
+from-decision	0e8a16	Implements a recorded owner decision
+github_actions	000000	Pull requests that update GitHub Actions code
+good first issue	7057ff	Good for newcomers
+help wanted	008672	Extra attention is needed
+hive: in progress	fbca04	
+invalid	e4e669	This doesn't seem right
 likely-done	cccccc	Probably finished by merged work; confirm and close
+main-red	ededed	waaagh traveling mode
 needs-decision	d93f0b	Blocked on an owner decision
 needs-evidence	e99695	Needs a measurement, repro or log before it can be acted on
+needs-human	d93f0b	A person must act (account, payment, secret, physical step)
 needs-plan	f9d0c4	Goal is clear; needs steps, acceptance criteria and files before work starts
 no-changelog	ededed	Changes shipped code but has nothing to tell users: the Changelog check passes
+performance	fbca04	A measured speed, CPU, memory or latency goal
+priority:p1	b60205	Hot path: something else in tinkworks needs it first
+priority:p2	d93f0b	Next after the hot path
+priority:p3	fbca04	Later
+question	d876e3	Further information is requested
+research	5319e7	The deliverable is findings or a design
+route-request	ededed	waaagh traveling mode
+route:parked	ededed	waaagh traveling mode
+size:L	5319e7	Large: should probably be an epic
+size:M	bfd4f2	Medium: a few days
+size:S	c2e0c6	Small: under a day
 tracking	5319e7	An epic: its parts are sub-issues
+wontfix	ffffff	This will not be worked on
