@@ -2,7 +2,7 @@
 
 Keeps a repository and the machines it runs on in shape: template updates, labels, worktrees, machine setup.
 
-**Status:** `labels` and `template status` work. Everything else is planned in [AGENTS.md](AGENTS.md); without a
+**Status:** `labels`, `template status` and `setup-machine` work. Everything else is planned in [AGENTS.md](AGENTS.md); without a
 subcommand the command exits with 2 and says nothing was done.
 
 ## What it will answer
@@ -12,7 +12,7 @@ that does what those scripts do:
 
 - take the template's newer changes, and say which ones a repository hasn't taken;
 - create or update a repository's labels from a file (`labels`, built);
-- set up a fresh Linux machine to build and test;
+- set up a fresh Linux machine to build and test (`setup-machine`, built);
 - make one working folder per branch, each with its own build output;
 - lint for another platform from any machine.
 
@@ -157,16 +157,44 @@ An entry that matches no difference is an error. If the difference is still ther
 side moved, the difference is reported as not listed, and the exit code is 1. If every difference that is left is listed,
 it is 3. The sums of a tool pinned at another version than the template's are only checked to be there, listed or not.
 
+## Setup machine
+
+```bash
+repo-upkeep setup-machine [--dir PATH] [--plan] [--no-warm] [--desktop] [--test-features FEATURES] [--low-disk-prefix PREFIX]
+```
+
+Takes a fresh Linux machine (a cloud agent's VM, a container; x86_64 or aarch64) to the versions the repository in
+`--dir` pins, then builds its code and tests once so that the first `cargo t` doesn't start cold. In order:
+
+1. System packages with `apt-get`, through `sudo` when not root: a C compiler, `pkg-config`, `git`, `curl`, `xz`,
+   `unzip` and `python3`, which the template's tests run. `--desktop` adds what a Rune
+   desktop app links to. On another distribution this step fails and names the packages that are missing.
+2. `rustup` if there is none, and the channel in `rust-toolchain.toml` with clippy, rustfmt and llvm-tools.
+3. The tools in `ci/tools.txt`. cargo-binstall, shellcheck, actionlint and bun, each if pinned, come from their
+   releases and must have the SHA-256 in `ci/tools.sha256`. Any other tool goes through `cargo binstall`, unless its
+   third column is `-`: those are named, not installed. Everything goes in `$CARGO_HOME/bin`.
+4. Low-disk mode, if the repository has a command for it (`scripts/ci/ci-setup.sh host` with ci-setup pinned, else
+   `scripts/low-disk.sh`) and that says this machine needs it: the variable goes in `~/.profile` and `~/.bashrc`, and the
+   settings in `$CARGO_HOME/config.toml`. A config somebody else wrote is left alone, and the step fails with the lines to
+   add. `--low-disk-prefix ERK_` is for a repository whose variables start with `ERK_`, not with ci-setup's `RB_`.
+5. `cargo fetch`, `cargo check --all-targets` and `cargo nextest run --no-run`, with `--test-features` for the last one.
+   `--no-warm` leaves this step out.
+
+The three files are read first: a broken line, or a tool without its SHA-256, is an error before anything is changed.
+After that a step that fails doesn't stop the next one, and the exit code is 5 with the failed steps named. A setup hook
+that must go on regardless adds `|| true`. Running it again skips what is in place. `--plan` prints the versions, on any
+system, and runs nothing.
+
 ## Exit codes
 
 | Code | Means |
 | --- | --- |
-| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `template status`, no difference, or every one is listed as intended |
+| 0 | Done, or nothing to do: the labels match (also after `--apply`, once read again); for `setup-machine`, every step passed, or `--plan` was printed; for `template status`, no difference, or every one is listed as intended |
 | 1 | `labels` or `template status` found differences and changed nothing; for `template status`, at least one is not listed as intended |
-| 2 | No answer: no subcommand, or a wrong command line |
+| 2 | No answer: no subcommand, or a wrong command line; for `setup-machine`, not Linux on x86_64 or aarch64, or no `HOME` |
 | 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none |
 | 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named |
-| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done |
+| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
 
 ## License
