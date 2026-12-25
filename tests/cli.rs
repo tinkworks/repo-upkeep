@@ -1554,6 +1554,11 @@ esac"#;
         code(&o, 5);
         assert_eq!(c.get("home/.cargo/config.toml"), own);
         assert!(err(&o).contains("jobs = 2"), "{}", err(&o));
+        // The same line in another table sets something else.
+        c.set("home/.cargo/config.toml", "[build]\nincremental = false\n[term]\njobs = 2\n");
+        let o = c.run(&["--no-warm"]);
+        code(&o, 5);
+        assert!(err(&o).contains("failed: low-disk mode."), "{}", err(&o));
         // Once they are added by hand, the run passes.
         c.set("home/.cargo/config.toml", &format!("{own}[build]\njobs = 2\n"));
         code(&c.run(&["--no-warm"]), 0);

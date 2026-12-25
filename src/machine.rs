@@ -466,7 +466,7 @@ impl Machine {
             println!("low-disk settings in {}", path.display());
             return Ok(());
         }
-        if settings.lines().filter(|l| !l.trim().is_empty()).all(|l| have.lines().any(|h| h.trim() == l.trim())) {
+        if has_settings(&have, settings) {
             println!("low-disk settings already in {}", path.display());
             return Ok(());
         }
@@ -487,6 +487,26 @@ impl Machine {
         }
         Ok(())
     }
+}
+
+/// Each line that isn't blank or a table's header, with the header it is under (empty above the first).
+fn lines_by_table(config: &str) -> Vec<(&str, &str)> {
+    let mut table = "";
+    let mut lines = Vec::new();
+    for line in config.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with('[') {
+            table = line;
+        } else {
+            lines.push((table, line));
+        }
+    }
+    lines
+}
+
+/// Whether a cargo config holds every one of the settings, each in the table it belongs to.
+fn has_settings(config: &str, settings: &str) -> bool {
+    let have = lines_by_table(config);
+    lines_by_table(settings).iter().all(|l| have.contains(l))
 }
 
 fn name_of(cmd: &Command) -> String {
@@ -723,6 +743,14 @@ mod tests {
         assert_eq!(got[0], ("ERK_LOW_DISK".to_string(), "1".to_string()));
         assert!(parse_exports("export A=$(id)\n").is_err());
         assert!(parse_exports("rm -rf x\n").is_err());
+    }
+
+    #[test]
+    fn low_disk_settings_count_only_in_their_own_table() {
+        let settings = "[build]\njobs = 2\n[profile.dev]\ndebug = 0\n";
+        assert!(has_settings("[profile.dev]\nopt-level = 1\n  debug = 0\n\n[build]\njobs = 2\n", settings));
+        assert!(!has_settings("[build]\njobs = 2\n[profile.dev]\nopt-level = 1\n[profile.release]\ndebug = 0\n", settings));
+        assert!(!has_settings("jobs = 2\n[build]\n[profile.dev]\ndebug = 0\n", settings), "above the first table");
     }
 
     #[test]
