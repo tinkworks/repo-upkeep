@@ -1316,3 +1316,222 @@ mod template {
         assert!(out(&o).contains(&want), "want {want}\n{}", out(&o));
     }
 }
+
+/// `worktree` on real repositories: an `origin` and a clone of it.
+mod worktree {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    struct Case {
+        dir: PathBuf,
+    }
+
+    impl Case {
+        fn new(name: &str) -> Self {
+            let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("worktree").join(name);
+            let _ = fs::remove_dir_all(&dir);
+            let origin = dir.join("origin");
+            fs::create_dir_all(&origin).expect("mkdir");
+            git(&origin, &["init", "-q"]);
+            fs::write(origin.join(".gitignore"), "target/\n").expect("write");
+            git(&origin, &["add", "-A"]);
+            git(&origin, &["commit", "-qm", "first"]);
+            git(&dir, &["clone", "-q", "origin", "tool"]);
+            // Newer than the clone: only a fetch sees it.
+            git(&origin, &["commit", "-q", "--allow-empty", "-m", "second"]);
+            Self { dir }
+        }
+
+        fn tool(&self) -> PathBuf {
+            self.dir.join("tool")
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            self.dir.join("tool.worktrees").join(name)
+        }
+
+        fn head(&self) -> String {
+            git(&self.dir.join("origin"), &["rev-parse", "HEAD"])
+        }
+
+        fn command(&self, args: &[&str]) -> Command {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_repo-upkeep"));
+            cmd.arg("worktree").args(args).current_dir(self.tool()).env_remove("CARGO_TARGET_DIR").env_remove("CARGO_BUILD_TARGET_DIR");
+            cmd
+        }
+
+        /// Runs `worktree`, checks what it exits with, and gives what it printed.
+        fn run(&self, code: i32, args: &[&str]) -> String {
+            exits(code, &self.command(args).output().expect("run repo-upkeep"))
+        }
+
+        /// The folders git knows and the branches there are: what a refusal must leave alone.
+        fn state(&self) -> String {
+            git(&self.tool(), &["worktree", "list", "--porcelain"]) + &git(&self.tool(), &["branch", "-v"])
+        }
+
+        fn refused(&self, code: i32, args: &[&str], why: &str) {
+            let before = self.state();
+            let said = self.run(code, args);
+            assert!(said.contains(why), "{said}");
+            assert_eq!(self.state(), before);
+        }
+    }
+
+    fn exits(code: i32, out: &Output) -> String {
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert_eq!(out.status.code(), Some(code), "{said}");
+        said
+    }
+
+    #[test]
+    fn add_makes_a_folder_on_a_new_branch_from_the_fetched_base() {
+        let c = Case::new("add");
+        let said = c.run(0, &["add", "work/8"]);
+        let dir = c.folder("work/8");
+        assert!(said.contains(&format!("worktree: {}\n", dir.display())), "{said}");
+        assert!(!said.contains("warning"), "{said}");
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "work/8");
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), c.head());
+        assert_eq!(git(&dir, &["for-each-ref", "--format=%(upstream)", "refs/heads/work/8"]), "", "tracks its base");
+    }
+
+    #[test]
+    fn from_inside_a_worktree_the_next_folder_is_beside_it() {
+        let c = Case::new("inside");
+        c.run(0, &["add", "one"]);
+        exits(0, &c.command(&["add", "two"]).current_dir(c.folder("one")).output().expect("run"));
+        assert!(c.folder("two").is_dir());
+    }
+
+    #[test]
+    fn root_and_base_are_taken_from_the_command_line() {
+        let c = Case::new("root");
+        let first = git(&c.tool(), &["rev-parse", "HEAD"]);
+        c.run(0, &["add", "x", "--root", "../elsewhere", "--base", "main"]);
+        assert_eq!(git(&c.dir.join("elsewhere/x"), &["rev-parse", "HEAD"]), first);
+    }
+
+    #[test]
+    fn a_shared_target_folder_is_warned_about() {
+        let c = Case::new("shared-target");
+        let said = exits(0, &c.command(&["add", "x"]).env("CARGO_TARGET_DIR", c.dir.join("t")).output().expect("run"));
+        assert!(said.contains("warning: CARGO_TARGET_DIR is set"), "{said}");
+    }
+
+    #[test]
+    fn add_refuses_what_exists_and_what_it_cannot_name() {
+        let c = Case::new("add-refused");
+        git(&c.tool(), &["branch", "taken"]);
+        c.refused(7, &["add", "taken"], "already exists");
+        fs::create_dir_all(c.folder("there")).expect("mkdir");
+        c.refused(7, &["add", "there"], "already exists");
+        for name in ["../out", "a b", "a.lock", "/abs", "a//b"] {
+            c.refused(2, &["add", name], "can't be a branch name");
+        }
+        c.refused(3, &["add", "x", "--base", "no-such"], "no commit no-such");
+        c.refused(4, &["add", "x", "--base", "origin/no-such"], "cannot fetch origin/no-such");
+        assert!(!c.folder("x").exists());
+    }
+
+    #[test]
+    fn outside_a_repository_is_an_error() {
+        let c = Case::new("outside");
+        for args in [["add", "x"], ["remove", "x"]] {
+            let mut cmd = c.command(&args);
+            cmd.current_dir(&c.dir).env("GIT_CEILING_DIRECTORIES", c.dir.parent().expect("parent"));
+            let said = exits(3, &cmd.output().expect("run"));
+            assert!(said.contains("not a git repository"), "{said}");
+        }
+    }
+
+    #[test]
+    fn reuse_keeps_the_folder_its_build_output_and_the_old_branch() {
+        let c = Case::new("reuse");
+        c.run(0, &["add", "old"]);
+        let dir = c.folder("old");
+        git(&dir, &["commit", "-q", "--allow-empty", "-m", "not merged"]);
+        let old = git(&dir, &["rev-parse", "HEAD"]);
+        fs::create_dir(dir.join("target")).expect("mkdir");
+        fs::write(dir.join("target/warm"), "").expect("write");
+        let said = c.run(0, &["add", "new", "--reuse", "old"]);
+        assert!(said.contains(&format!("worktree: {}\n", dir.display())), "{said}");
+        assert_eq!(git(&dir, &["branch", "--show-current"]), "new");
+        assert_eq!(git(&dir, &["rev-parse", "HEAD"]), c.head());
+        assert!(dir.join("target/warm").exists());
+        assert_eq!(git(&c.tool(), &["rev-parse", "old"]), old);
+
+        // The folder is now called `old` and holds `new`: only the branch finds it, and nothing goes inside it.
+        git(&c.tool(), &["branch", "-qD", "old"]);
+        c.refused(7, &["add", "old/deeper"], "inside the worktree");
+        c.refused(3, &["remove", "old"], "no worktree has the branch old");
+        c.run(0, &["remove", "new"]);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn reuse_refuses_a_folder_with_changes_and_a_branch_that_exists() {
+        let c = Case::new("reuse-refused");
+        c.run(0, &["add", "old"]);
+        git(&c.tool(), &["branch", "taken"]);
+        c.refused(7, &["add", "taken", "--reuse", "old"], "already exists");
+        c.refused(3, &["add", "new", "--reuse", "no-such"], "no worktree has the branch no-such");
+        c.refused(7, &["add", "new", "--reuse", "main"], "main checkout");
+        fs::write(c.folder("old").join("note"), "x").expect("write");
+        c.refused(7, &["add", "new", "--reuse", "old"], "uncommitted changes");
+    }
+
+    #[test]
+    fn remove_takes_the_folder_and_keeps_the_branch() {
+        let c = Case::new("remove");
+        c.run(0, &["add", "work/8"]);
+        c.run(0, &["add", "work/9"]);
+        fs::create_dir(c.folder("work/8/target")).expect("mkdir");
+        let said = c.run(0, &["remove", "work/8"]);
+        assert!(said.contains("kept: the branch work/8"), "{said}");
+        assert!(!c.folder("work/8").exists());
+        assert!(c.folder("work/9").is_dir());
+        git(&c.tool(), &["rev-parse", "--verify", "work/8"]);
+        c.run(0, &["remove", "work/9"]);
+        assert!(!c.folder("work").exists(), "an empty folder is left behind");
+        assert!(c.folder("").is_dir());
+    }
+
+    #[test]
+    fn remove_refuses_what_would_lose_work() {
+        let c = Case::new("remove-refused");
+        c.refused(3, &["remove", "no-such"], "no worktree has the branch no-such");
+        c.refused(7, &["remove", "main"], "main checkout");
+        c.run(0, &["add", "x"]);
+        git(&c.tool(), &["worktree", "lock", "../tool.worktrees/x"]);
+        c.refused(7, &["remove", "x"], "is locked");
+        git(&c.tool(), &["worktree", "unlock", "../tool.worktrees/x"]);
+        // Untracked files count, also for a user who hides them.
+        git(&c.tool(), &["config", "status.showUntrackedFiles", "no"]);
+        fs::write(c.folder("x").join("note"), "x").expect("write");
+        c.refused(7, &["remove", "x"], "uncommitted changes");
+        assert!(c.folder("x").join("note").exists());
+    }
+
+    #[test]
+    fn remove_forgets_a_folder_deleted_by_hand() {
+        let c = Case::new("remove-gone");
+        c.run(0, &["add", "x"]);
+        fs::remove_dir_all(c.folder("x")).expect("rm");
+        c.run(0, &["remove", "x"]);
+        assert!(!c.state().contains("tool.worktrees/x"));
+    }
+}

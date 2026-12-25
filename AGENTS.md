@@ -50,6 +50,8 @@ gh workflow run ci.yml -f job=rust -f ref=<full sha> -f test='test(=name)'
   each is compared. Mirrors those scripts; a change there is copied here.
 - `src/intended.rs`: the list of intended differences (`.github/template-differences.txt`): reads it, and says why an
   entry no longer holds. An entry must not depend on `State`: a shallow clone, as in CI, can't tell `changed` from `both`.
+- `src/worktree.rs`: `worktree add` and `remove`: finds a folder by its branch, never forces, never resets or deletes a
+  branch. The one place that writes to the repository through `git`.
 - `src/git.rs`: runs `git`: reads the repository (never writes it), and clones the template without file contents
   into a scratch folder that is removed afterwards.
 - `tests/cli.rs`: runs the built binary.
@@ -62,7 +64,8 @@ tinkworks/rust-build#310. One subcommand at a time, smallest first:
 
 1. `labels`: built (`src/labels.rs`, `src/github.rs`). Left: take `scripts/repo/labels.sh` out of the template, and
    give each copy an issue or a pull request (item 6).
-2. `worktree`: one folder per branch.
+2. `worktree`: one folder per branch. Built (`src/worktree.rs`). Left: a release the copies can use, then an issue or a
+   pull request for each copy of `scripts/worktree.sh` (item 6).
 3. `template`: `status`, then `update`. Tested on a repository that has drifted. `status` is built for tools made by
    the new-tool skill (`src/template.rs`, `src/git.rs`). Left: whole copies that record `.template.toml`, `--json`,
    then `update`.
