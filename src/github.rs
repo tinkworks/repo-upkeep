@@ -314,21 +314,23 @@ impl Response {
     }
 }
 
-/// All labels of the repository. Every page is read; any failure is an error, never a shorter list.
+/// All labels of the repository. Every page is read, up to the first that is not full: each is a new `gh` process and
+/// connection, so an empty one more is not asked for. Any failure is an error, never a shorter list.
 pub(crate) fn read_labels(repo: &Repo) -> Result<Vec<Label>, String> {
     let mut labels: Vec<Label> = Vec::new();
     for page in 1..=MAX_PAGES {
         let endpoint = format!("repos/{}/labels?per_page={PAGE}&page={page}", repo.as_str());
         let text = gh(Kind::Read, &[&endpoint, "--jq", ".[] | [.name, .color, (.description // \"\")] | @tsv"]).map_err(|f| f.message)?;
         let rows = parse_rows(&text).map_err(|e| format!("page {page}: {e}"))?;
-        if rows.is_empty() {
-            return Ok(labels);
-        }
+        let last = rows.len() < PAGE;
         for row in rows {
             if labels.iter().any(|l| l.name.to_lowercase() == row.name.to_lowercase()) {
                 return Err(format!("page {page}: label {} came twice", show(&row.name)));
             }
             labels.push(row);
+        }
+        if last {
+            return Ok(labels);
         }
     }
     Err(format!("more than {MAX_PAGES} pages of labels; not reading on"))
