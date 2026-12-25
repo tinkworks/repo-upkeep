@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::labels::show;
@@ -35,7 +35,11 @@ pub(crate) fn git(dir: &Path) -> Command {
 }
 
 pub(crate) fn run(mut cmd: Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
+    text(cmd.output().map_err(|e| format!("cannot run git: {e}"))?)
+}
+
+/// What a finished `git` printed, or why it failed.
+pub(crate) fn text(out: Output) -> Result<String, String> {
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         let said = said.trim();

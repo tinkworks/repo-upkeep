@@ -195,8 +195,9 @@ repo-upkeep worktree remove <branch>
 
 `add` makes the new branch and a folder for it, `<main checkout>.worktrees/<branch>`, so each branch builds into its own
 `target/`. `--root` puts the folder somewhere else. The branch starts from `origin/main`, or from `--base`; a base
-`origin/NAME` is fetched first, and a failed fetch is an error. The branch doesn't track its base. A branch or a folder
-that exists already is refused. If `CARGO_TARGET_DIR` is set to one place for all, `add` warns that the builds are not
+`origin/NAME` is fetched first, and a failed fetch is an error. `--base HEAD` is the commit of the folder the command
+runs in. The branch doesn't track its base. A branch or a folder that exists already is refused, and so is a folder
+inside another linked worktree. If `CARGO_TARGET_DIR` is set to one place for all, `add` warns that the builds are not
 apart.
 
 `--reuse` switches the folder of a finished branch to the new one instead, so the next build is warm. The folder keeps
@@ -217,9 +218,9 @@ refuses a locked one. Nothing is forced. Both name the branch, where `scripts/wo
 | 2 | No answer: no subcommand, or a wrong command line; for `setup-machine`, not Linux on x86_64 or aarch64, or no `HOME`; for `worktree add`, a name that can't be a branch |
 | 3 | An input file is missing, unreadable, empty or broken; for `template status`, the folder is not in a git repository, nothing in it came from the template, it is a whole copy (`.template.toml`), the template has no new-tool skill, or every difference is listed but an entry of the list matches none; for `worktree`, not in a git repository, no folder has the branch, or the base is no commit |
 | 4 | GitHub or the template could not be read (no network, no such repository, still rate-limited), `gh` or `git` could not be run, or the repository is not named; for `worktree add`, the base could not be fetched |
-| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it. For `worktree`, git failed while making, switching or removing the folder |
+| 5 | `labels --apply` failed partway, also when still rate-limited; the message lists what was done. A step of `setup-machine` failed; the message names it. For `worktree`, git failed while making, switching or removing the folder; the message says if a new branch was left behind |
 | 6 | `labels --apply` made its changes and GitHub still differs when read again |
-| 7 | `worktree` refused and changed nothing: the branch or the folder exists, the folder has uncommitted changes or is locked, or it is the main checkout |
+| 7 | `worktree` refused and changed nothing: the branch or the folder exists, the folder would be inside another worktree, has uncommitted changes or is locked, or it is the main checkout |
 
 ## License
 

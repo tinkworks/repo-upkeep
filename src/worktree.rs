@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::Exit;
-use crate::git::{git, run as output};
+use crate::git::{git, run as output, text};
 use crate::labels::show;
 
 #[derive(clap::Subcommand)]
@@ -94,7 +94,8 @@ impl Repo {
     fn read() -> Result<Self, Stop> {
         let mut cmd = git(Path::new("."));
         cmd.args(["worktree", "list", "--porcelain", "-z"]);
-        let mut all = parse_list(&output(cmd).map_err(|e| (Exit::BadInput, format!("cannot list the worktrees here: {e}")))?);
+        let out = cmd.output().map_err(|e| (Exit::CannotRead, format!("cannot run git: {e}")))?;
+        let mut all = parse_list(&text(out).map_err(|e| (Exit::BadInput, format!("cannot list the worktrees here: {e}")))?);
         if all.is_empty() {
             return Err((Exit::BadInput, "git lists no worktree here".to_string()));
         }
@@ -166,9 +167,10 @@ fn start(repo: &Repo, base: &str) -> Result<String, Stop> {
         repo.git(&["fetch", "--quiet", "origin", &map])
             .map_err(|e| (Exit::CannotRead, format!("cannot fetch {base}, so no worktree was made: {e}")))?;
     }
-    let commit = repo
-        .git(&["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{base}^{{commit}}")])
-        .map_err(|_| (Exit::BadInput, format!("there is no commit {}; nothing was changed", show(base))))?;
+    // Here, not in the main checkout: `HEAD` is the one of the folder the command runs in.
+    let mut cmd = git(Path::new("."));
+    cmd.args(["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{base}^{{commit}}")]);
+    let commit = output(cmd).map_err(|_| (Exit::BadInput, format!("there is no commit {}; nothing was changed", show(base))))?;
     Ok(commit.trim().to_string())
 }
 
@@ -180,7 +182,7 @@ fn add(args: &Add) -> Result<(), Stop> {
     }
     let repo = Repo::read()?;
     let full = format!("refs/heads/{branch}");
-    repo.git(&["check-ref-format", &full]).map_err(|_| bad_name())?;
+    repo.git(&["check-ref-format", "--branch", branch]).map_err(|_| bad_name())?;
     if repo.git(&["show-ref", "--verify", "--quiet", &full]).is_ok() {
         return Err((Exit::Refused, format!("the branch {branch} already exists; nothing was changed")));
     }
@@ -190,18 +192,20 @@ fn add(args: &Add) -> Result<(), Stop> {
         let commit = start(&repo, &args.base)?;
         let mut cmd = git(&dir);
         cmd.args(["checkout", "--quiet", "--no-track", "-b", branch, &commit, "--"]);
-        output(cmd).map_err(|e| (Exit::ApplyFailed, format!("could not switch {} to {branch}: {e}", path(&dir))))?;
+        output(cmd)
+            .map_err(|e| (Exit::ApplyFailed, format!("could not switch {} to {branch}: {e}{}", path(&dir), left(branch, &commit))))?;
         dir
     } else {
         let root = args.root.clone().unwrap_or_else(|| default_root(&repo.main.dir));
         let root = std::path::absolute(&root).map_err(|e| (Exit::NoAnswer, format!("cannot use --root {}: {e}", path(&root))))?;
         let dir = root.join(branch);
-        free(&root, &dir)?;
+        free(&repo, &dir)?;
         let commit = start(&repo, &args.base)?;
         let mut cmd = git(&repo.main.dir);
         // Not tracking the base: a plain `git push` must not aim at it.
         cmd.args(["worktree", "add", "--quiet", "--no-track", "-b", branch, "--"]).arg(&dir).arg(&commit);
-        output(cmd).map_err(|e| (Exit::ApplyFailed, format!("could not make the worktree {}: {e}", path(&dir))))?;
+        output(cmd)
+            .map_err(|e| (Exit::ApplyFailed, format!("could not make the worktree {}: {e}{}", path(&dir), left(branch, &commit))))?;
         dir
     };
     println!("worktree: {}", path(&dir));
@@ -210,14 +214,33 @@ fn add(args: &Add) -> Result<(), Stop> {
     Ok(())
 }
 
+/// What a failed `add` left behind: git makes the branch before the folder, and a hook can fail after both. The branch
+/// is not deleted here, but the next try is refused while it exists.
+fn left(branch: &str, commit: &str) -> String {
+    let Ok(repo) = Repo::read() else { return String::new() };
+    if let Ok(found) = repo.folder_of(branch) {
+        return format!("; the branch {branch} was made and is checked out in {}", path(&found.dir));
+    }
+    match repo.git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]) {
+        Ok(at) if at.trim() == commit => {
+            format!("; the branch {branch} was made: clear it with `git branch -D {branch}` before trying again")
+        }
+        _ => String::new(),
+    }
+}
+
 /// Refuses a folder that is there already, or that would be inside another branch's folder.
-fn free(root: &Path, dir: &Path) -> Result<(), Stop> {
+fn free(repo: &Repo, dir: &Path) -> Result<(), Stop> {
     if dir.symlink_metadata().is_ok() {
         return Err((Exit::Refused, format!("{} already exists; nothing was changed", path(dir))));
     }
-    // After `--reuse`, the folder `work` can hold another branch while `work/8` is a free name.
-    match dir.ancestors().skip(1).take_while(|d| *d != root).find(|d| d.join(".git").exists()) {
-        Some(outer) => Err((Exit::Refused, format!("{} would be inside the worktree {}; nothing was changed", path(dir), path(outer)))),
+    // After `--reuse`, the folder `work` can hold another branch while `work/8` is a free name. `--root` can point into
+    // one too. Inside the main checkout is allowed: some keep an ignored folder there.
+    let near = dir.ancestors().find_map(|d| d.canonicalize().ok()).unwrap_or_default();
+    match repo.linked.iter().find(|w| w.dir.canonicalize().is_ok_and(|d| near.starts_with(d))) {
+        Some(outer) => {
+            Err((Exit::Refused, format!("{} would be inside the worktree {}; nothing was changed", path(dir), path(&outer.dir))))
+        }
         None => Ok(()),
     }
 }

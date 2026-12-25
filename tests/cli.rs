@@ -1822,4 +1822,62 @@ mod worktree {
         c.run(0, &["remove", "x"]);
         assert!(!c.state().contains("tool.worktrees/x"));
     }
+
+    #[test]
+    fn head_as_the_base_is_the_folder_the_command_runs_in() {
+        let c = Case::new("base-head");
+        c.run(0, &["add", "one"]);
+        c.run(0, &["add", "old"]);
+        let one = c.folder("one");
+        git(&one, &["commit", "-q", "--allow-empty", "-m", "own"]);
+        let own = git(&one, &["rev-parse", "HEAD"]);
+        for args in [&["add", "two", "--base", "HEAD"][..], &["add", "three", "--reuse", "old", "--base", "HEAD"]] {
+            exits(0, &c.command(args).current_dir(&one).output().expect("run"));
+            assert_eq!(git(&c.tool(), &["rev-parse", args[1]]), own);
+        }
+    }
+
+    #[test]
+    fn a_failed_add_says_which_branch_it_left_and_how_to_clear_it() {
+        let c = Case::new("add-failed");
+        fs::write(c.dir.join("file"), "").expect("write");
+        let said = c.run(5, &["add", "x", "--root", "../file"]);
+        assert!(said.contains("git branch -D x"), "{said}");
+        git(&c.tool(), &["branch", "-D", "x"]);
+        c.run(0, &["add", "x"]);
+    }
+
+    #[test]
+    fn a_failing_hook_leaves_a_folder_that_is_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let c = Case::new("hook-failed");
+        let hook = c.tool().join(".git/hooks/post-checkout");
+        fs::create_dir_all(hook.parent().expect("parent")).expect("mkdir");
+        fs::write(&hook, "#!/bin/sh\nexit 1\n").expect("write");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let said = c.run(5, &["add", "x"]);
+        assert!(said.contains("the branch x was made and is checked out in"), "{said}");
+    }
+
+    #[test]
+    fn a_root_inside_a_worktree_is_refused() {
+        let c = Case::new("root-inside");
+        c.run(0, &["add", "one"]);
+        for root in ["../tool.worktrees/one", "../tool.worktrees/one/deeper"] {
+            c.refused(7, &["add", "x", "--root", root], "inside the worktree");
+        }
+        c.run(0, &["add", "x", "--root", "inside-main"]);
+    }
+
+    #[test]
+    fn head_is_not_a_branch_name() {
+        Case::new("named-head").refused(2, &["add", "HEAD"], "can't be a branch name");
+    }
+
+    #[test]
+    fn without_git_nothing_can_be_read() {
+        let c = Case::new("no-git");
+        let said = exits(4, &c.command(&["add", "x"]).env("PATH", c.dir.join("empty")).output().expect("run"));
+        assert!(said.contains("cannot run git"), "{said}");
+    }
 }
