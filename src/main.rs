@@ -51,7 +51,8 @@ struct Cli {
 enum Command {
     /// Compare `.github/labels.tsv` with a repository's labels; create or change them with `--apply`.
     ///
-    /// Never deletes or renames a label. A label that exists only on GitHub is listed.
+    /// Never deletes a label, and renames one only from an earlier name that the file gives. A label that exists only on
+    /// GitHub is listed.
     Labels(labels::Args),
     /// Compare a repository with the template it was made from.
     #[command(subcommand)]

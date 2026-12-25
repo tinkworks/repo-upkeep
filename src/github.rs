@@ -403,9 +403,9 @@ pub(crate) fn read_label(repo: &Repo, name: &str) -> Result<Option<Label>, Strin
 /// A write that GitHub refused.
 #[derive(Debug)]
 pub(crate) enum Refused {
-    /// A create: a label of that name exists (names ignore letter case).
+    /// A create or a rename: a label of that name exists (names ignore letter case).
     Exists(String),
-    /// An update: no label of that name exists.
+    /// An update or a rename: no label of that name exists.
     Missing(String),
     /// Anything else.
     Other(String),
@@ -419,7 +419,7 @@ impl Refused {
     }
 }
 
-/// Whether GitHub refused a create because the name is taken, read as `gh label create --force` reads it: a 422 whose
+/// Whether GitHub refused a create or a rename because the name is taken, read as `gh label create --force` reads it: a 422 whose
 /// one error is `already_exists` on `name`.
 fn name_taken(failure: &Failure) -> bool {
     let body: String = failure.body.chars().filter(|c| !c.is_whitespace()).collect();
@@ -453,13 +453,27 @@ pub(crate) fn create(repo: &Repo, label: &Label) -> Result<(), Refused> {
 
 /// Changes the color and description of the label GitHub knows as `name`. The name is not changed.
 pub(crate) fn update(repo: &Repo, name: &str, label: &Label) -> Result<(), Refused> {
+    patch(repo, name, label, &[])
+}
+
+/// Renames the label GitHub knows as `name` to the name of `label`, with its color and description. Issues keep it.
+pub(crate) fn rename(repo: &Repo, name: &str, label: &Label) -> Result<(), Refused> {
+    patch(repo, name, label, &["-f", &format!("new_name={}", label.name)])
+}
+
+fn patch(repo: &Repo, name: &str, label: &Label, more: &[&str]) -> Result<(), Refused> {
     let endpoint = format!("repos/{}/labels/{}", repo.as_str(), path_segment(name));
-    gh(
-        Kind::Write,
-        &["--method", "PATCH", &endpoint, "-f", &format!("color={}", label.color), "-f", &format!("description={}", label.description)],
-    )
-    .map(drop)
-    .map_err(|f| if f.status == Some(404) { Refused::Missing(f.message) } else { Refused::Other(f.message) })
+    let (color, description) = (format!("color={}", label.color), format!("description={}", label.description));
+    let args = [&["--method", "PATCH", &endpoint, "-f", &color, "-f", &description], more].concat();
+    gh(Kind::Write, &args).map(drop).map_err(|f| {
+        if f.status == Some(404) {
+            Refused::Missing(f.message)
+        } else if name_taken(&f) {
+            Refused::Exists(f.message)
+        } else {
+            Refused::Other(f.message)
+        }
+    })
 }
 
 #[cfg(test)]
