@@ -26,6 +26,12 @@ pub(crate) struct Args {
     /// Make the changes. Without it nothing is changed.
     #[arg(long)]
     apply: bool,
+    /// Count a label that only GitHub has as a difference too.
+    #[arg(long, conflicts_with = "apply")]
+    strict: bool,
+    /// Print GitHub's labels as a new file, and compare nothing.
+    #[arg(long, conflicts_with_all = ["apply", "strict", "file"])]
+    export: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,7 +167,6 @@ fn name_error(what: &str, name: &str) -> Option<String> {
 }
 
 /// One line of the file for a label, the way `parse_file` reads it back. A name it cannot write is an error.
-#[cfg(test)]
 fn file_line(label: &Label) -> Result<String, String> {
     let name = &label.name;
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || show(name) != *name {
@@ -169,6 +174,30 @@ fn file_line(label: &Label) -> Result<String, String> {
     }
     let name = if name.starts_with(['#', '"']) { format!("\"{}\"", name.replace('"', "\"\"")) } else { name.clone() };
     Ok(format!("{name}\t{}\t{}\n", label.color, label.description))
+}
+
+/// The file for GitHub's labels, sorted by name in lower case. It must read back as the same labels: what the file
+/// cannot hold (a tab in a description, no label at all) is an error, never left out.
+fn file_text(have: &[Label]) -> Result<String, Vec<String>> {
+    let mut labels: Vec<&Label> = have.iter().collect();
+    labels.sort_by_key(|l| l.name.to_lowercase());
+    let mut errors = Vec::new();
+    let mut text = String::from("# name, color (hex, no #), description, earlier names; separated by tabs\n");
+    for label in &labels {
+        match file_line(label) {
+            Ok(line) => text.push_str(&line),
+            Err(e) => errors.push(e),
+        }
+    }
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let back = parse_file(&text)?;
+    if back.iter().map(|row| &row.label).eq(labels) {
+        Ok(text)
+    } else {
+        Err(vec!["the file would not read back as the same labels".to_string()])
+    }
 }
 
 /// The labels of the file. Every broken line is reported, so one run shows them all.
@@ -397,7 +426,35 @@ fn fail(exit: Exit, message: &str) -> Exit {
     exit
 }
 
+/// Prints the file for the labels GitHub has. Only the file goes to stdout, so it can be redirected.
+fn export(args: &Args) -> Exit {
+    let repo = match args.repo.as_deref().map_or_else(Repo::from_git, Repo::parse) {
+        Ok(repo) => repo,
+        Err(e) => return fail(Exit::CannotRead, &e),
+    };
+    let have = match github::read_labels(&repo) {
+        Ok(have) => have,
+        Err(e) => return fail(Exit::CannotRead, &format!("cannot read the labels of {}: {e}", repo.as_str())),
+    };
+    match file_text(&have) {
+        Ok(text) => {
+            print!("{text}");
+            eprintln!("{} labels of {} on {}", have.len(), repo.as_str(), github::HOST);
+            Exit::Ok
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("{}: {e}", repo.as_str());
+            }
+            fail(Exit::BadInput, &format!("the labels of {} cannot be written as a file; nothing was printed", repo.as_str()))
+        }
+    }
+}
+
 pub(crate) fn run(args: &Args) -> Exit {
+    if args.export {
+        return export(args);
+    }
     let text = match fs::read(&args.file) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => text,
@@ -426,6 +483,14 @@ pub(crate) fn run(args: &Args) -> Exit {
     };
     let plan = plan(&want, &have);
     print!("{}", describe(&plan));
+    if args.strict && !plan.only_on_github.is_empty() {
+        println!(
+            "{} labels are only on GitHub: add each to {}, or delete it on GitHub; nothing was changed",
+            plan.only_on_github.len(),
+            args.file.display()
+        );
+        return Exit::Differs;
+    }
     if plan.changes.is_empty() {
         println!("no difference: every label in {} is on GitHub as written", args.file.display());
         return Exit::Ok;
@@ -713,6 +778,19 @@ mod tests {
         assert!(file_line(&label(" x", "ffffff", "")).is_err());
         assert!(file_line(&label("a\tb", "ffffff", "")).is_err());
         assert!(file_line(&label("b\u{200b}ug", "ffffff", "")).is_err());
+    }
+
+    #[test]
+    fn an_export_is_sorted_and_reads_back_or_is_an_error() {
+        let have = [label("b", "ffffff", ""), label("#1", "000000", "x"), label("A", "111111", "y")];
+        let text = file_text(&have).unwrap();
+        let names: Vec<String> = parse_file(&text).unwrap().into_iter().map(|r| r.label.name).collect();
+        assert_eq!(names, ["#1", "A", "b"]);
+        // Each would be lost, or break the file, if it were written.
+        for bad in [label("a\u{200b}", "ffffff", ""), label("a", "ffffff", "x\ty"), label("a", "ffffff", "x\ny")] {
+            assert!(file_text(&[have[0].clone(), bad.clone()]).is_err(), "{bad:?}");
+        }
+        assert!(file_text(&[]).is_err(), "no labels");
     }
 
     #[test]

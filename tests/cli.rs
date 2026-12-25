@@ -305,6 +305,43 @@ exit 0
     const RENAMED: &str = "type:bug\t222222\tB\tbug\nz\t333333\tC\n";
 
     #[test]
+    fn strict_counts_a_label_only_on_github() {
+        let f = Fake::new("strict");
+        f.set("page-1", &format!("{ALL_THREE}extra\t000000\t\n"));
+        assert_eq!(f.run(&[]).status.code(), Some(0));
+        let o = f.run(&["--strict"]);
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("only on GitHub \"extra\""), "{}", out(&o));
+        f.set("page-1", ALL_THREE);
+        assert_eq!(f.run(&["--strict"]).status.code(), Some(0));
+        assert_eq!(f.run(&["--strict", "--apply"]).status.code(), Some(2));
+        assert_eq!(f.writes(), "");
+    }
+
+    #[test]
+    fn an_export_is_a_file_that_matches() {
+        let f = Fake::new("export");
+        f.set("page-1", ALL_THREE);
+        let export = || {
+            Command::new(env!("CARGO_BIN_EXE_repo-upkeep"))
+                .args(["labels", "--repo", "o/r", "--export"])
+                .env("PATH", f.dir.join("bin"))
+                .env("FAKE_DIR", &f.dir)
+                .output()
+                .expect("run")
+        };
+        let o = export();
+        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
+        f.set("labels.tsv", &out(&o));
+        let check = f.run(&["--strict"]);
+        assert_eq!(check.status.code(), Some(0), "{}{}", out(&check), err(&check));
+        f.set("page-1", "");
+        let o = export();
+        assert_eq!((o.status.code(), out(&o).as_str()), (Some(3), ""), "{}", err(&o));
+        assert_eq!(f.writes(), "");
+    }
+
+    #[test]
     fn a_rename_is_shown_and_not_made_without_apply() {
         let f = Fake::new("rename-plan");
         f.set("labels.tsv", RENAMED).set("page-1", "Bug\t000000\tB\nz\t333333\tC\n");
