@@ -48,7 +48,7 @@ marks, U+00AD SOFT HYPHEN, U+FEFF, variation selectors, tag characters and the r
 work: U+FE0F after an emoji (`⚠️`) or in a keycap (`1️⃣`), and U+200D between two emoji (`👩‍💻`, `🏳️‍🌈`, `🧑🏽‍🚀`),
 are part of what is shown. A flag of a region such as England is refused, as its tag characters do not show. So is a word that needs U+200C or U+200D, as some in Persian and
 Sinhala do. The same
-rule decides what is printed escaped as `\u{..}`. All pages of labels are read, and a failed read is an error, never "no difference". After `--apply` the
+rule decides what is printed escaped as `\u{..}`. All pages of labels are read (one with fewer than 100 is the last), and a failed read is an error, never "no difference". After `--apply` the
 labels are read again and what GitHub now has is printed; a failure halfway says what was done, what failed and what
 was not tried.
 

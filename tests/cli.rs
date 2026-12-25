@@ -270,7 +270,7 @@ exit 0
         let w = f.writes();
         assert!(w.contains("--method POST repos/o/r/labels -f name=new-one -f color=111111 -f description=New"), "{w}");
         assert_eq!(w.lines().count(), 1, "only the missing label is written: {w}");
-        assert_eq!(f.timeline(), "read, read, POST new-one, read, read", "one write is not paused");
+        assert_eq!(f.timeline(), "read, POST new-one, read", "one write is not paused");
         assert!(!out(&o).contains("one second apart"), "one write has no pause to announce: {}", out(&o));
         assert!(out(&o).contains("GitHub now has 3 labels"), "{}", out(&o));
     }
@@ -302,16 +302,44 @@ exit 0
         assert_eq!(f.writes(), "");
     }
 
+    /// `rows`, filled up with labels named after `prefix` to the 100 that GitHub serves on a full page.
+    fn full_page(prefix: &str, rows: &str) -> String {
+        let filler = (rows.lines().count()..100).map(|i| format!("{prefix}-{i}\tcccccc\t\n"));
+        rows.to_string() + &filler.collect::<String>()
+    }
+
     #[test]
     fn reads_every_page() {
         let f = Fake::new("pages");
-        f.set("page-1", "bug\td73a4a\tSomething is broken\n")
-            .set("page-2", "blocked\tb60205\tWaits\n")
+        f.set("page-1", &full_page("p1", "bug\td73a4a\tSomething is broken\n"))
+            .set("page-2", &full_page("p2", "blocked\tb60205\tWaits\n"))
             .set("page-3", "new-one\t111111\tNew\nextra\t222222\t\n");
         let o = f.run(&[]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-        assert!(out(&o).contains("1 only on GitHub"), "{}", out(&o));
-        assert!(f.log().contains("page=4"), "reads until an empty page: {}", f.log());
+        assert!(out(&o).contains("199 only on GitHub"), "{}", out(&o));
+        assert_eq!(f.timeline(), "read, read, read", "the page that is not full is the last: {}", f.log());
+    }
+
+    #[test]
+    fn a_check_of_fewer_than_100_labels_is_one_call() {
+        let f = Fake::new("one-call");
+        let full = full_page("p1", ALL_THREE);
+        let (short, _) = full.trim_end().rsplit_once('\n').expect("more than one row");
+        f.set("page-1", short);
+        let o = f.run(&[]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("96 only on GitHub"), "99 labels: {}", out(&o));
+        assert_eq!(f.log().lines().count(), 1, "{}", f.log());
+    }
+
+    #[test]
+    fn a_full_page_may_be_the_last() {
+        let f = Fake::new("exactly-100");
+        f.set("page-1", &full_page("p1", ALL_THREE));
+        let o = f.run(&[]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert!(out(&o).contains("97 only on GitHub"), "{}", out(&o));
+        assert_eq!(f.timeline(), "read, read", "100 labels may have more after them: {}", f.log());
     }
 
     #[test]
@@ -328,7 +356,7 @@ exit 0
     #[test]
     fn a_failure_on_a_later_page_is_an_error() {
         let f = Fake::new("page-2-fails");
-        f.set("page-1", ALL_THREE).set("read-fail-2", "gh: Bad Gateway (HTTP 502)\n");
+        f.set("page-1", &full_page("p1", ALL_THREE)).set("read-fail-2", "gh: Bad Gateway (HTTP 502)\n");
         let o = f.run(&[]);
         assert_eq!(o.status.code(), Some(4));
         assert!(err(&o).contains("502"), "{}", err(&o));
@@ -363,7 +391,7 @@ exit 0
         f.set("labels.tsv", ABC).set("page-1", "a\t000000\told\n").set("after-page-1", ABC);
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-        assert_eq!(f.timeline(), "read, read, PATCH a, wait 1000 ms, POST b, wait 1000 ms, POST c, read, read");
+        assert_eq!(f.timeline(), "read, PATCH a, wait 1000 ms, POST b, wait 1000 ms, POST c, read");
         assert!(out(&o).contains("writing 3 labels one second apart, as GitHub asks: about 2 s of pauses\n"), "{}", out(&o));
     }
 
@@ -385,7 +413,7 @@ exit 0
         assert_eq!(w.lines().count(), 3, "a and c created, B changed: {w}");
         assert_eq!(calls(&f, "--method POST repos/o/r/labels -f name=b"), 1, "{}", f.log());
         // The refused create was a write too, so the change after it is paused; the read between them is not.
-        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, read, wait 1000 ms, PATCH B, wait 1000 ms, POST c, read, read");
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, read, wait 1000 ms, PATCH B, wait 1000 ms, POST c, read");
         let s = out(&o);
         assert!(s.contains("changed: \"a\", \"b\", \"c\"\n"), "{s}");
         assert!(s.contains("created after the read, so changed instead: \"b\"\n"), "{s}");
@@ -529,7 +557,7 @@ exit 0
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         // A write is sent again no sooner than a second, whatever GitHub says.
         assert!(err(&o).contains("GitHub limits the rate (HTTP 429); waiting 1 s, then try 2 of 4"), "{}", err(&o));
-        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 1000 ms, POST b, wait 1000 ms, POST c, read, read");
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 1000 ms, POST b, wait 1000 ms, POST c, read");
         assert_eq!(tries_of_b(&f), 2, "{}", f.log());
         let w = f.writes();
         assert_eq!(w.lines().count(), 3, "{w}");
@@ -541,7 +569,7 @@ exit 0
         let f = limited("rate-limit-spaced", "429 Too Many Requests", "Retry-After: 3\n", 1);
         let o = f.run(&["--apply"]);
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
-        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 3000 ms, POST b, wait 1000 ms, POST c, read, read");
+        assert_eq!(f.timeline(), "read, POST a, wait 1000 ms, POST b, wait 3000 ms, POST b, wait 1000 ms, POST c, read");
     }
 
     #[test]
@@ -594,7 +622,7 @@ exit 0
         assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
         assert!(out(&o).contains("no difference"), "{}", out(&o));
         assert_eq!(f.log().lines().filter(|l| l.contains("&page=1")).count(), 2, "{}", f.log());
-        assert_eq!(f.timeline(), "read, wait 0 ms, read, read", "a read waits as GitHub says");
+        assert_eq!(f.timeline(), "read, wait 0 ms, read", "a read waits as GitHub says");
     }
 
     #[test]
@@ -611,11 +639,11 @@ exit 0
     fn terminal_escapes_in_a_description_are_not_printed() {
         let f = Fake::new("hostile");
         f.set("page-1", "bug\td73a4a\t\u{1b}[2J\u{1b}]0;pwned\u{7}\u{202e}\nextra\t000000\t\u{9b}31m\n");
-        f.set("read-fail-2", "gh: \u{1b}[31mboom\n");
+        f.set("read-fail-1", "gh: \u{1b}[31mboom\n");
         let o = f.run(&[]);
         assert_eq!(o.status.code(), Some(4));
         assert!(!err(&o).contains('\u{1b}'), "{:?}", err(&o));
-        std::fs::remove_file(f.dir.join("read-fail-2")).expect("remove");
+        std::fs::remove_file(f.dir.join("read-fail-1")).expect("remove");
         let o = f.run(&[]);
         assert_eq!(o.status.code(), Some(1));
         let s = out(&o);
