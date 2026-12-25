@@ -31,13 +31,27 @@ cargo build --release
 repo-upkeep labels [--repo OWNER/NAME] [--file .github/labels.tsv] [--apply]
 ```
 
-Compares the file (name, color and description per line, separated by tabs) with the labels of a GitHub repository.
-Without `--apply` it only prints what it would create or change. It never deletes or renames a label: one that is only
+Compares the file (name, color, description and, if it had others, its earlier names per line, separated by tabs) with the labels of a GitHub repository.
+Without `--apply` it only prints what it would create, rename or change. It never deletes a label, and renames one only from an earlier name in the file: one that is only
 on GitHub is listed, and a name that differs only in case counts as the same label. The repository is shown before
 anything is changed; without `--repo` it is the `origin` remote, which must be on github.com (https or ssh, any port; for ssh and git a user part
 may hold only letters, digits, `.`, `_`, `-` and an optional `:password`; any other host is refused). Lines starting with `#` are comments. A label whose name starts with `#` or `"`
 is written in double quotes, `"` inside doubled (`"#1 priority"`); a `#` line that looks like a label (a color in its
 second field) is an error, not a comment.
+
+To rename a label, change its name in the file and write the old one in the fourth field, `aliases`:
+
+```text
+type:bug	d73a4a	Something isn't working	bug, defect
+```
+
+If GitHub has no `type:bug` but has `bug`, that label is renamed, so every issue that has it keeps it, and it gets the
+line's color and description in the same request. The plan shows it as `rename "bug" -> "type:bug"`. Earlier names are
+separated by commas; one with a comma in it, or that starts with `"`, is written in double quotes, `"` inside doubled. The
+description may be empty, but its tab must be there. If GitHub has more than one of the earlier names, the first in the
+line is renamed. A label is never renamed to a name that GitHub already has: the old label is then left as it is and a
+note says so, as its issues must be moved by hand. A note alone doesn't change the exit code. An alias that is also a label in the file, or an alias of two labels, is
+an error. An alias can stay in the file: once no label has that name, it does nothing.
 
 The file is checked first: a broken line, a wrong color, a name twice or no label at all is an error before GitHub is
 asked anything. So is a byte-order mark at the start of the file, and a name with a character that does not show, since
@@ -56,7 +70,8 @@ A label can appear or go between the read and the write (Dependabot creates `dep
 request, and two runs can overlap). A create that GitHub refuses because the name is taken (a 422 whose one error is
 `already_exists` on `name`, as `gh label create --force` reads it) reads that label by name, which GitHub matches in
 any letter case, and changes it if it differs, keeping GitHub's name. A change that gets 404 creates the label with the
-file's name; GitHub also answers 404 when the token may not write labels, and then the create fails too and the run stops. Each repair is tried once for a label: if it fails too, the run stops, so two runs that undo each other
+file's name, and so does a rename that gets 404, which also takes a label of the new name if there is one by now (another
+run may have renamed it). A rename refused because the new name is taken changes the label of that name and leaves the old one. GitHub also answers 404 when the token may not write labels, and then the create fails too and the run stops. Each repair is tried once for a label: if it fails too, the run stops, so two runs that undo each other
 cannot loop. A 422 for any other reason stops the run. The summary names the labels handled this way.
 
 A rate limit (a 429, or a 403 with `retry-after` or `x-ratelimit-remaining: 0`) on a read or a write is waited out and
@@ -66,7 +81,7 @@ further try; a write waits at least one second, as below. A refused request chan
 wait is at most 300 seconds: a longer wait stops the run at once, without waiting. Every rate-limit wait is printed. Any other 403
 stops at once.
 
-`--apply` pauses one second between two writes (a create or a change, also one GitHub refuses), as GitHub's
+`--apply` pauses one second between two writes (a create, a rename or a change, also one GitHub refuses), as GitHub's
 [best practices](https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#pause-between-mutative-requests)
 ask of an integration that makes many: there is no pause before the first write or after the last, and reads are never
 paused. This costs about a second per label written: n writes take n - 1 seconds of pauses, on top of the time GitHub

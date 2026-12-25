@@ -298,8 +298,87 @@ exit 0
         assert!(s.contains("change \"bug\": color 000000 -> d73a4a"), "{s}");
         assert!(s.contains("create \"new-one\""), "{s}");
         assert!(s.contains("only on GitHub \"extra\" (not touched)"), "{s}");
-        assert!(s.contains("1 to create, 1 to change, 1 already match, 1 only on GitHub"), "{s}");
+        assert!(s.contains("1 to create, 0 to rename, 1 to change, 1 already match, 1 only on GitHub"), "{s}");
         assert_eq!(f.writes(), "");
+    }
+
+    const RENAMED: &str = "type:bug\t222222\tB\tbug\nz\t333333\tC\n";
+
+    #[test]
+    fn a_rename_is_shown_and_not_made_without_apply() {
+        let f = Fake::new("rename-plan");
+        f.set("labels.tsv", RENAMED).set("page-1", "Bug\t000000\tB\nz\t333333\tC\n");
+        let o = f.run(&[]);
+        assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+        let s = out(&o);
+        assert!(s.contains("rename \"Bug\" -> \"type:bug\": color 000000 -> 222222\n"), "{s}");
+        assert!(s.contains("0 to create, 1 to rename, 0 to change, 1 already match, 0 only on GitHub"), "{s}");
+        assert_eq!(f.writes(), "");
+    }
+
+    #[test]
+    fn applies_a_rename_with_one_patch() {
+        let f = Fake::new("rename");
+        f.set("labels.tsv", RENAMED).set("page-1", "Bug\t000000\tB\nz\t333333\tC\n");
+        f.set("after-page-1", "type:bug\t222222\tB\nz\t333333\tC\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(
+            f.writes(),
+            "api --hostname github.com --include --method PATCH repos/o/r/labels/Bug -f color=222222 -f description=B -f new_name=type:bug\n"
+        );
+        assert!(out(&o).contains("changed: \"type:bug\"\n"), "{}", out(&o));
+    }
+
+    #[test]
+    fn a_label_is_not_renamed_when_the_new_name_exists() {
+        let f = Fake::new("rename-both");
+        f.set("labels.tsv", RENAMED).set("page-1", "bug\t000000\tB\ntype:bug\t222222\tB\nz\t333333\tC\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(f.writes(), "");
+        let s = out(&o);
+        assert!(s.contains("note \"type:bug\": its earlier name \"bug\" is a label of its own"), "{s}");
+        assert!(s.contains("only on GitHub \"bug\" (not touched)"), "{s}");
+    }
+
+    #[test]
+    fn a_new_name_taken_after_the_read_leaves_the_old_label() {
+        let f = Fake::new("rename-race-taken");
+        f.set("labels.tsv", RENAMED).set("page-1", "bug\t000000\tB\nz\t333333\tC\n").set("exists-on", "new_name=");
+        f.set("label-type%3Abug", "type:bug\t000000\told\n");
+        f.set("after-page-1", "bug\t000000\tB\ntype:bug\t222222\tB\nz\t333333\tC\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(f.timeline(), "read, PATCH bug, read, wait 1000 ms, PATCH type%3Abug, read");
+        assert!(!f.writes().contains("new_name"), "{}", f.writes());
+        let s = out(&o);
+        assert!(s.contains("created after the read, so changed instead: \"type:bug\"\n"), "{s}");
+        assert!(s.contains("note \"type:bug\": its earlier name \"bug\" is a label of its own"), "{s}");
+    }
+
+    #[test]
+    fn a_label_renamed_by_another_run_after_the_read_is_not_an_error() {
+        let f = Fake::new("rename-race-done");
+        f.set("labels.tsv", RENAMED).set("page-1", "bug\t222222\tB\nz\t333333\tC\n");
+        f.set("gone-on", "labels/bug ").set("exists-on", "name=type:bug -f color").set("label-type%3Abug", "type:bug\t222222\tB\n");
+        f.set("after-page-1", "type:bug\t222222\tB\nz\t333333\tC\n");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+        assert_eq!(f.writes(), "");
+        assert!(out(&o).contains("already as the file says, so not written: \"type:bug\"\n"), "{}", out(&o));
+    }
+
+    #[test]
+    fn a_rename_that_is_refused_stops_the_run() {
+        // GitHub answers 404 to a write by someone who may only read: the create after it fails too.
+        let f = Fake::new("rename-no-write");
+        f.set("labels.tsv", RENAMED).set("page-1", "bug\t222222\tB\n").set("gone-on", "--method ");
+        let o = f.run(&["--apply"]);
+        assert_eq!(o.status.code(), Some(5), "{}{}", out(&o), err(&o));
+        let e = err(&o);
+        assert!(e.contains("or the token may not write labels") && e.contains("failed: \"type:bug\""), "{e}");
+        assert!(e.contains("not tried: \"z\""), "{e}");
     }
 
     /// `rows`, filled up with labels named after `prefix` to the 100 that GitHub serves on a full page.
