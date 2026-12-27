@@ -32,7 +32,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
       - run: cargo build --locked --profile ci
       # A pull request that changes the file differs from GitHub until it is merged and applied, so there a
       # difference (exit code 1) is a warning. A broken file or a failed read fails everywhere.
@@ -62,7 +62,7 @@ jobs:
       contents: read
       issues: write # create and change labels
     steps:
-      - uses: tinkworks/ci-setup@2a6b7100e5c26a17d59651057971e8134a2df5d0 # v0.3.11
+      - uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
       - run: cargo build --locked --profile ci
       - name: Apply the file
         env:
