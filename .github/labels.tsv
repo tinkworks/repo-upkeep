@@ -47,6 +47,8 @@ question	d876e3	Further information is requested
 research	5319e7	The deliverable is findings or a design
 route-request	ededed	waaagh traveling mode
 route:parked	ededed	waaagh traveling mode
+rust_toolchain_package_manager	d34516	Pull requests that update rust_toolchain_package_manager code
+schedule-red	ededed	waaagh traveling mode
 size:L	5319e7	Large: should probably be an epic
 size:M	bfd4f2	Medium: a few days
 size:S	c2e0c6	Small: under a day
